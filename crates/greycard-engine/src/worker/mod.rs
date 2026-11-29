@@ -47,6 +47,7 @@ mod shelf;
 #[cfg(test)]
 mod tests;
 mod thumbs;
+mod writer;
 
 #[cfg(test)]
 use self::decode::open;
@@ -268,6 +269,30 @@ pub enum Job {
     FetchLenses,
     /// The worker's own: a device arrived and nothing else is queued.
     Gpu,
+}
+
+impl Job {
+    /// What the job is, in a word or two for the log.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Job::Open { .. } => "an open",
+            Job::Develop { .. } => "a develop",
+            Job::DevelopAside { .. } => "the Original's develop",
+            Job::Fill { .. } => "a fill",
+            Job::Settle { .. } => "the whole sharpen",
+            Job::Thumbnail { .. } | Job::CachedThumbnail { .. } => "a thumbnail",
+            Job::ExportSet { .. } | Job::ExportFrame { .. } => "an export",
+            Job::Mask { .. } => "a mask",
+            Job::People => "finding people",
+            Job::Landscape => "the landscape masks",
+            Job::MaskPicture { .. } => "the refined masks' picture",
+            Job::Keep { .. } => "a save",
+            Job::MasksFor(_) => "another frame's masks",
+            Job::PersonOn(_) => "a person on another frame",
+            Job::Fetch { .. } | Job::FetchRuntime { .. } | Job::FetchLenses => "a download",
+            Job::Gpu => "the GPU's context",
+        }
+    }
 }
 
 /// A frame to look for a person on ([`Job::PersonOn`]).
@@ -790,6 +815,9 @@ struct Queue {
     remote_checks_by_test: (usize, Option<prefetch::RemoteFs>),
     /// The newest open or develop; an older one still queued is dropped.
     develop: Option<Job>,
+    /// What the worker's thread is on, by `Job::kind`, and since when:
+    /// none while it waits for work (`Worker::doing`).
+    doing: Option<(&'static str, std::time::Instant)>,
     /// What the window shows of the open frame (`Worker::set_seen`),
     /// which a develop's first round sharpens alone.
     seen: Option<Seen>,
@@ -871,6 +899,10 @@ struct Queue {
     /// dropped, as a test has them (`Ai::free_memory_by_test`).
     #[cfg(test)]
     free_by_test: Option<(u64, u64)>,
+    /// The machine's free memory as an export's hand-off reads it, as a
+    /// test has it (`writer::room_beside`): none to read the machine's.
+    #[cfg(test)]
+    export_free_by_test: Option<Option<u64>>,
     /// What the worker's other models give back each time the card is
     /// given back across them, as a test has it.
     #[cfg(test)]
@@ -905,6 +937,11 @@ struct Queue {
     /// Where the next open panics, as a test has it.
     #[cfg(test)]
     open_panics_by_test: Option<OpenPanic>,
+    /// The next settle fails as a walk that errs does, its base left
+    /// as it was, without walking, and this ask for the refined masks'
+    /// picture comes in as it runs.
+    #[cfg(test)]
+    settle_fails_by_test: Option<Job>,
 }
 
 /// Where a test has an open panic: in the read of its file, or once it

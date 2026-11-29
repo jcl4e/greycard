@@ -1274,6 +1274,57 @@ clears or a tester asks for it.
       the viewport runs its shader twin, which the parity test holds
       to the CPU; tiles at full size, with the CPU as the fallback and
       the reference (an outside review, 2026-11-02)
+- [ ] The worker's `run` given an `OpenFrame` that owns what is owed
+      to the frame on screen: `run` is 1,995 lines with three
+      hand-rolled state machines, and each deferred phase costs about
+      300 (an outside review, 2026-11-28)
+- [ ] `Ai` cut down after its split into `ai/`: 65 fields, 11 of them
+      test-only, `Side` repeating seven; a fill ledger, a short's
+      state, and the sessions as structs of their own; a request
+      struct for the raster chain's eight arguments; `fill_or_run`
+      (347 lines) and `raster_of` (262) in parts; the 1024-or-512
+      removal choice as named states
+- [ ] `finish.rs` cut down: 7,902 lines, with a four-deep chain of
+      12-argument functions (an outside review, 2026-11-28)
+- [ ] An export written to a temporary name and renamed: a quit
+      during a slow write leaves a cut-off file under the final name
+- [ ] A conflict save moved off the UI thread: a read of up to
+      256 MB, a parse, a folder listing, and a second synced write,
+      on exactly the slow share (an outside review, 2026-11-28)
+- [ ] Three copies joined in some orders leave a turn owed that
+      another order clears: the meta join keeps the newer copy's
+      stamp where both hold one value, and loses where a turn came
+      from (§764; 2 walks in 400)
+- [ ] A sidecar's kept copies shown and opened in the window; today
+      the cap of four removes the oldest with no word (an outside
+      review, 2026-11-28)
+- [ ] The highlight fill's trainer in the repository, since its
+      weights ship in every binary (§719), and the X-Trans trainers'
+      Python environment pinned (an outside review, 2026-11-28)
+- [ ] Draft translations marked in the language picker (an outside
+      review, 2026-11-28)
+- [ ] One memory policy: the shelf budget, the focus stack, the
+      denoiser's tiles, and the remove each size themselves, HDR and
+      panorama check no room, and unified memory is told from
+      discrete two ways (an outside review, 2026-11-28)
+- [ ] The process stamp decided before 1.0: any slider move stamps
+      the current process on a state, against "until its owner
+      updates it", and a stamp once written stays (an outside review,
+      2026-11-28)
+- [ ] A fuzz target that reaches the decode and its sparse readers;
+      none under `fuzz/` does (a review, 2026-11-28)
+- [ ] The lens database's fetch given a timeout, a size cap, and a
+      hash (an outside review, 2026-11-28)
+- [ ] History's step labels are an English protocol under eleven
+      translations; a step named by a key (an outside review,
+      2026-11-28)
+- [ ] The three durable-write variants made one (an outside review,
+      2026-11-28)
+- [ ] Slint enums where the window passes strings and ints (an
+      outside review, 2026-11-28)
+- [ ] The engine's test-only seams (`by_test`, 246 of them) counted
+      down, and the viewport's 112 `Params` lanes given a layout
+      check (an outside review, 2026-11-28)
 - [ ] Samples below black kept through the demosaic: measured (§549),
       the clamp lifts the darkest 1% by 3% at ten stops under white
       on an ISO 1250 frame, under one raw unit, and dropping it would
@@ -1401,6 +1452,10 @@ clears or a tester asks for it.
 #### Nice-to-have
 
 - [ ] Flexible dual monitor support; color management per display.
+      Testers' first version (discussion 235, 2026-11-28): a second
+      window with the open picture alone, its own zoom and pan, the
+      crop's handles on the main window and the result on the second;
+      later the grid, the lightbox, or a reference photo there
 - [ ] The crop frame easier to take hold of: an edge is grabbed along
       its whole length today, but a tester found only the corners
       (reddit, 2026-11-14); measure the edges' reach, widen it, and
@@ -1691,9 +1746,6 @@ clears or a tester asks for it.
       (discussion 59, 2026-11-09). Asked for again as the stand-in
       for darktable's tone equalizer, with more bands than Light's
       three (reddit, 2026-11-23)
-- [ ] An export's finish and encode run while the next frame
-      develops, on a writer thread: a third of a batch's time on a GPU
-      (§761)
 - [ ] A learned denoiser's answer the same fresh and from its disk
       cache: the cache's 16-bit store rounds it, so a first develop
       and a later one differ by up to 6 levels of 255 in the shadows;
@@ -1733,10 +1785,74 @@ clears or a tester asks for it.
       `{date:FMT}`, for the import's Name and the export's, so files
       from several cameras sort by time in a file manager (issue 223,
       2026-11-28)
-- [ ] Hasselblad 3FR and FFF files listed and opened: neither
-      extension is among the raws a folder shows, though rawler
-      decodes 3FR; check an X2D file, and Phocus's compressed FFF
-      apart (issue 222, 2026-11-28)
+- [ ] An XMP greycard has not read, meeting a rating given here: it
+      is laid over the rating whatever was set (§124); fill only what
+      was never set here, by the stamps and no clock. And a frame
+      with both `IMG.CR3.xmp` and `IMG.xmp`: one is read and written,
+      the other left stale; a mark for each, or one file chosen for
+      good. Both the owner's call (issue 229; the branch
+      `issue-229-wide` and its review hold a first try)
+- [ ] A toned monochrome look (sepia, a split tone) passing a
+      saturated color's part outside sRGB with its color, as a grey
+      look did: told by its output varying little at one luminance;
+      a Fujifilm Sepia match is fitted as color and needs the fit's
+      side too (issue 232)
+- [ ] A Monochrome look fitted before 0.12.0 is a color table and is
+      never offered a refit: flagged in the Camera match sheet where
+      its group now reads as monochrome (issue 232)
+- [ ] A first pass over a share with Lightroom XMPs beside its raws
+      takes about a second a frame: the take is serial after a
+      parallel read, and reads the XMP four or five times and probes
+      the raw twice; take inside the read-ahead (issue 231)
+- [ ] A bare mount point told by its device (a network root whose
+      device is its parent's), not by an empty folder: a watcher's
+      or the window's folder pass under one still marks its frames
+      missing (issue 231)
+- [ ] **Read again**, in a root's menu, asks for a pass over it; a
+      slow share said in softer words than "isn't reachable"; a
+      second look before a root's tiles are dimmed (issue 231; the
+      words are the owner's)
+- [ ] The indexer's serve loop holds seven pieces of state for
+      passes put by, walks kept, and looks owed: one record a job
+      if a fourth lifecycle comes (issue 231's reviews)
+- [ ] The ARM64 Linux leg's first run: by hand from master before
+      a tag; then a tester's word on a Raspberry Pi 5 (Vulkan on
+      v3dv, its largest texture, the runtime's processor floor);
+      a time limit on tentative legs once the expression is linted
+      (issue 236)
+- [ ] A Heal's or Clone's two pins shown as soon as it is made, not
+      only once it is chosen in the list; and the source set by a
+      second click after the repair is placed, as a tester asked
+      (issue 233)
+- [ ] A mark on a grid or strip tile whose picture is behind its
+      edit, from queued until the new picture shows, and another
+      where making it failed (issue 239); with it, which picture a
+      tile shows: the camera's preview, the develop, or the
+      companion JPEG (issue 240). Check first that pasted frames
+      near the screen are remade without being opened (§452): a
+      tester's recording shows them waiting
+- [ ] A changed Scale said when Done takes it: the note under Scale
+      shows only while the sheet is open, and Done closes it
+      (issue 241); the live change above ends the need
+- [ ] The pick, reject, and unflag keys rebindable in Settings >
+      Keys, their Shift forms following (discussion 59, 2026-11-28)
+- [ ] A running export shown in one place in every view, with a bar
+      and its count: the grid has a small line near the top and the
+      loupe a bar elsewhere, and a tester lost it switching views;
+      the same place for other long jobs (issue 242)
+- [ ] A relight: directional light placed over the Depth mask's map
+      (pixls 61420, 2026-11-28)
+- [ ] The Sony ILX-LR1 opened: not in rawler's camera table, the
+      sensor the a7R V's; upstream (issue 230, 2026-11-28)
+- [ ] A color harmonizer: hues pulled toward a chosen harmony, as
+      darktable's (discussion 147, 2026-11-28)
+- [ ] The guide as a PDF with each release (discussion 59,
+      2026-11-28)
+- [ ] Hasselblad beyond the X2D 100C: FFF is not listed, since
+      rawler picks its decompressor by the body and not the file, and
+      a Flextight scan is an FFF too; the X2D II 100C and 907X are
+      listed and refused as unknown cameras; no XCD lens is in
+      lensfun. Upstream, with a sample of each (issue 222)
 - [ ] One camera, one name: a Sony's JPEG says SONY and its raw Sony,
       so the Camera chip lists the body twice; a camera JPEG's make
       and model through the same table as a raw's (issue 225,

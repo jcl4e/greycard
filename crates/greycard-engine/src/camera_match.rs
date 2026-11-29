@@ -441,14 +441,20 @@ fn spread<'a>(frames: &[&'a Frame], want: usize) -> Vec<&'a Frame> {
 
 /// A look's name for a body and a style: the camera as the panel names
 /// it and the style without the maker said twice, "Canon EOS R6m2
-/// Faithful", made safe as a file name in the store.
+/// Faithful", made safe as a file name in the store. A maker with one
+/// rendering keys its group by its name alone, so its look is the
+/// camera's name alone, "Hasselblad X2D 100C".
 pub(crate) fn look_name(camera: &str, maker: &str, style: &str) -> String {
     let says_maker = camera.to_lowercase().starts_with(&maker.to_lowercase()) && !maker.is_empty();
     let bare = style
         .strip_prefix(maker)
         .map(str::trim_start)
-        .filter(|s| says_maker && !s.is_empty());
-    sanitize(&format!("{camera} {}", bare.unwrap_or(style)))
+        .filter(|_| says_maker);
+    sanitize(&match bare {
+        Some("") => camera.to_string(),
+        Some(word) => format!("{camera} {word}"),
+        None => format!("{camera} {style}"),
+    })
 }
 
 /// A name as a file name the look store takes: no separator, nothing a
@@ -854,6 +860,8 @@ pub enum Progress {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupResult {
     pub camera: String,
+    /// The maker as the style reader names it.
+    pub maker: String,
     pub style: String,
     /// The look's name in the store.
     pub name: String,
@@ -927,9 +935,10 @@ impl GroupResult {
                 ),
                 None => format!("{}: borrowed, fitted on {from}", self.name),
             },
-            Outcome::Skipped(why) => {
-                format!("{} {}: skipped, {why}", self.camera, style_word(self))
-            }
+            Outcome::Skipped(why) => match style_word(self) {
+                "" => format!("{}: skipped, {why}", self.camera),
+                word => format!("{} {word}: skipped, {why}", self.camera),
+            },
             Outcome::Refused(why) => format!("{}: {why}", self.name),
             Outcome::Failed(why) => format!("{}: not written, {why}", self.name),
             Outcome::Canceled => format!("{}: canceled", self.name),
@@ -959,8 +968,12 @@ impl GroupResult {
     }
 }
 
+/// The style of a result's group without its maker: empty for a maker
+/// with one rendering, whose key is its name alone.
 fn style_word(r: &GroupResult) -> &str {
-    r.style.split_once(' ').map_or(r.style.as_str(), |(_, s)| s)
+    r.style
+        .strip_prefix(r.maker.as_str())
+        .map_or(r.style.as_str(), str::trim_start)
 }
 
 /// One frame's block pairs, finished at the camera's exposure.
@@ -1500,6 +1513,7 @@ fn run_with(
     let mut fitted: HashMap<usize, (Model, usize)> = HashMap::new();
     let canceled = |g: &Group| GroupResult {
         camera: g.camera.clone(),
+        maker: g.maker.clone(),
         style: g.style.clone(),
         name: g.name(),
         outcome: Outcome::Canceled,
@@ -1533,6 +1547,7 @@ fn run_with(
         let name = g.name();
         let mut result = GroupResult {
             camera: g.camera.clone(),
+            maker: g.maker.clone(),
             style: g.style.clone(),
             name: name.clone(),
             outcome: Outcome::Canceled,
@@ -1769,6 +1784,102 @@ mod tests {
     use super::*;
 
     const CH: DisplayCurve = DisplayCurve::Channels;
+
+    /// A camera match fitted on a monochrome set and written as the
+    /// editor writes one: a shoot of muted colors and skin, its camera
+    /// side the camera's grey.
+    fn monochrome_match() -> greycard_core::lut::Look {
+        use greycard_match::color::{decode3, srgb_encode};
+        let mut state = 0x6a09_e667_u32;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let x: Vec<[f32; 3]> = (0..6000)
+            .map(|i| {
+                let c = [unit(), unit(), unit()].map(|v| 0.05 + 0.9 * v);
+                let g = (c[0] + c[1] + c[2]) / 3.0;
+                if i % 2 == 0 {
+                    let t = 0.15 + 0.8 * c[0];
+                    [t, t * (0.80 + 0.06 * c[1]), t * (0.68 + 0.08 * c[2])]
+                } else {
+                    c.map(|v| g + 0.2 * (v - g))
+                }
+            })
+            .collect();
+        let y: Vec<[f32; 3]> = x
+            .iter()
+            .map(|c| {
+                let lin = decode3(*c);
+                let e =
+                    srgb_encode((0.45 * lin[0] + 0.45 * lin[1] + 0.10 * lin[2]).clamp(0.0, 1.0));
+                [e - 0.3 * e * (1.0 - e) * (1.0 - 2.0 * e); 3]
+            })
+            .collect();
+        let model = Model::fit(&x, &y, Default::default());
+        assert!(model.monochrome);
+        let text = greycard_match::cube::cube_text(&model, "Monochrome", &[]);
+        let table = greycard_core::lut::Lut3d::from_cube(&text).expect("the fitted table");
+        greycard_core::lut::Look::new(std::sync::Arc::new(table), 1.0).unwrap()
+    }
+
+    /// Issue 232: a look fitted for a monochrome style leaves no color
+    /// on any input. A saturated blue past sRGB (a coat in daylight, in
+    /// the working space) and lights past white, under every display
+    /// curve, into sRGB, P3, and Rec.2020. Read at its cube
+    /// (`gamut::look_kept`), the part of a color outside the table's
+    /// gamut kept its chroma, and the blue came out blue.
+    #[test]
+    fn a_monochrome_match_leaves_no_color() {
+        use greycard_render::finish::{Baked, Source, finish_pixel_with};
+        let look = monochrome_match();
+        let mut colors = vec![[0.03, 0.06, 0.5], [0.02, 0.02, 0.9], [8.0, 6.0, 12.0]];
+        for i in 0..600 {
+            let h = i as f32 * 0.618_034 * std::f32::consts::TAU;
+            let level = 0.01 * 2f32.powf((i % 12) as f32);
+            let s = 0.5 + 0.5 * ((i * 7) % 11) as f32 / 10.0;
+            let c = [h, h - 2.094, h + 2.094].map(|a| 0.5 + 0.5 * s * a.cos());
+            colors.push(c.map(|v| v * level));
+        }
+        let mut worst = (0.0f32, [0.0f32; 3], String::new());
+        for curve in DisplayCurve::ALL {
+            let edit = greycard_edit::Edit {
+                display_curve: curve,
+                ..Default::default()
+            };
+            let global = Baked::global(&edit, Source::SCENE);
+            for space in [
+                greycard_render::export::Space::Srgb,
+                greycard_render::export::Space::DisplayP3,
+                greycard_render::export::Space::Rec2020,
+            ] {
+                let m = space.matrix();
+                for px in &colors {
+                    let o = finish_pixel_with(
+                        *px,
+                        &global,
+                        &[],
+                        0.0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(&look),
+                        &m,
+                    );
+                    let spread = o.iter().fold(f32::MIN, |a, v| a.max(*v))
+                        - o.iter().fold(f32::MAX, |a, v| a.min(*v));
+                    if spread > worst.0 {
+                        worst = (spread, *px, format!("{curve:?} {space:?} {o:?}"));
+                    }
+                }
+            }
+        }
+        eprintln!("a monochrome match's most color: {worst:?}");
+        assert!(worst.0 * 255.0 < 0.25, "{worst:?}");
+    }
 
     fn frame(folder: &str, day: usize, fixed: bool) -> Frame {
         Frame {
@@ -2247,11 +2358,57 @@ mod tests {
             look_name("Odd/Cam: 2", "Canon", "Canon User Def. 1"),
             "Odd Cam 2 Canon User Def. 1"
         );
+        // A maker with one rendering: the body's name alone.
+        assert_eq!(
+            look_name("Hasselblad X2D 100C", "Hasselblad", "Hasselblad"),
+            "Hasselblad X2D 100C"
+        );
+        assert_eq!(
+            look_name("X2D 100C", "Hasselblad", "Hasselblad"),
+            "X2D 100C Hasselblad"
+        );
         assert_eq!(sanitize("../..//x"), "x");
         assert_eq!(sanitize("  "), "Camera look");
         assert_eq!(sanitize("a..b"), "a.b");
         let name = look_name("Canon EOS R5", "Canon", "Canon Unknown (0x87)");
         assert!(greycard_edit_io::looks::path_for(&name).is_some(), "{name}");
+    }
+
+    /// A skipped group's line names the body and the style once, and a
+    /// maker with one rendering by the body alone.
+    #[test]
+    fn a_skipped_line_names_the_style_without_its_maker() {
+        let skipped = |camera: &str, maker: &str, style: &str| {
+            GroupResult {
+                camera: camera.into(),
+                maker: maker.into(),
+                style: style.into(),
+                name: look_name(camera, maker, style),
+                outcome: Outcome::Skipped("too few".into()),
+                dropped: Vec::new(),
+                left_out: 0,
+                radial: Vec::new(),
+                one_folder: false,
+                replaced: None,
+            }
+            .line()
+        };
+        assert_eq!(
+            skipped("Canon EOS R5", "Canon", "Canon Faithful"),
+            "Canon EOS R5 Faithful: skipped, too few"
+        );
+        assert_eq!(
+            skipped(
+                "OM System OM-1",
+                "OM Digital Solutions",
+                "OM Digital Solutions Natural"
+            ),
+            "OM System OM-1 Natural: skipped, too few"
+        );
+        assert_eq!(
+            skipped("Hasselblad X2D 100C", "Hasselblad", "Hasselblad"),
+            "Hasselblad X2D 100C: skipped, too few"
+        );
     }
 
     #[test]

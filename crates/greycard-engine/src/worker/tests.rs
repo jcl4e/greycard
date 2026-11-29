@@ -8851,7 +8851,7 @@ fn write_sidecar(raw: &std::path::Path, edit: Edit, turn: u8) {
         ..greycard_edit::Sidecar::default()
     };
     sidecar
-        .save_in(raw, greycard_edit::Placement::Beside)
+        .save_unchecked(raw, greycard_edit::Placement::Beside)
         .expect("the sidecar written");
 }
 
@@ -9065,7 +9065,7 @@ fn a_virtual_copy_s_line_is_the_one_read_first() {
         .expect("the version")
         .record(warm.clone());
     sidecar
-        .save_in(b, greycard_edit::Placement::Beside)
+        .save_unchecked(b, greycard_edit::Placement::Beside)
         .expect("written");
 
     let read = |version: Option<&str>| match peek(&read_first_at(b, version, Side::Next), &|| false)
@@ -9290,7 +9290,7 @@ fn a_line_never_developed_is_read_first_with_its_seed_to_come() {
         .expect("the version")
         .record(white_at(6500.0));
     sidecar
-        .save_in(b, greycard_edit::Placement::Beside)
+        .save_unchecked(b, greycard_edit::Placement::Beside)
         .expect("written");
     let read = |version: Option<&str>| match peek(&read_first_at(b, version, Side::Next), &|| false)
     {
@@ -9621,4 +9621,134 @@ fn a_save_waits_for_its_develop_past_another_job() {
     rig.kept();
     assert!(edited.all_kept_by(&hash, key, crate::edited_pictures::EDITED_RECIPE));
     rig.quiet();
+}
+
+/// Two sets on the worker back to back, the same file for each, under
+/// Skip and under Increment: the second sees the first's file on the
+/// disk, as it did a frame at a time, though that file was written on
+/// the writer's thread.
+#[test]
+fn a_set_queued_behind_another_sees_its_last_file() {
+    for policy in [
+        greycard_render::export::OnExists::Skip,
+        greycard_render::export::OnExists::Increment,
+    ] {
+        let (dir, paths) = dngs(
+            &format!("two-sets-{}", policy.name()),
+            &["two.dng"],
+            1600,
+            1200,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let worker = Worker::new(move |o| {
+            if let Outcome::SetFrameDone { done, .. } = o {
+                tx.lock().unwrap().send(done).unwrap();
+            }
+        });
+        let out = dir.join("out.jpg");
+        let frame = || crate::queue::Frame {
+            source: paths[0].clone(),
+            edit: Edit::default(),
+            version: None,
+            turn: 0,
+            time_shift: 0,
+            seed_blend: false,
+            out: out.clone(),
+            moved_from: None,
+        };
+        let set = || {
+            Arc::new(crate::queue::Set::new(
+                1,
+                None,
+                greycard_render::export::Settings::default(),
+                policy,
+            ))
+        };
+        worker.send(Job::ExportSet {
+            set: set(),
+            frames: vec![frame()],
+        });
+        worker.send(Job::ExportSet {
+            set: set(),
+            frames: vec![frame()],
+        });
+        let wait = std::time::Duration::from_secs(120);
+        let first = rx.recv_timeout(wait).expect("first");
+        let second = rx.recv_timeout(wait).expect("second");
+        worker.stop();
+        assert!(
+            matches!(first, crate::queue::Done::Exported { .. }),
+            "{first:?}"
+        );
+        match policy {
+            greycard_render::export::OnExists::Skip => assert!(
+                matches!(second, crate::queue::Done::Skipped { .. }),
+                "{policy:?}: {second:?}"
+            ),
+            _ => assert!(
+                matches!(&second, crate::queue::Done::Exported { path, .. } if *path != out),
+                "{policy:?}: {second:?}"
+            ),
+        }
+        crate::testing::remove_dir_retry(&dir);
+    }
+}
+
+/// A set's frames are written on the writer's thread, said from there,
+/// where the machine has room for a frame beside the next develop; with
+/// too little free, or nothing read of it, each is written and said on
+/// the worker's own thread before the next is begun. Either way every
+/// frame is said in order, written.
+#[test]
+fn a_set_s_frames_are_written_beside_the_next_develop_with_room() {
+    const GIB: u64 = 1 << 30;
+    for (free, beside) in [(Some(64 * GIB), true), (Some(GIB), false), (None, false)] {
+        let (dir, paths) = dngs("beside", &["beside.dng"], 160, 120);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let worker = Worker::new(move |o| {
+            if let Outcome::SetFrameDone { index, done, .. } = o {
+                let thread = std::thread::current().name().map(String::from);
+                tx.lock().unwrap().send((index, done, thread)).unwrap();
+            }
+        });
+        worker.export_free_by_test(free);
+        let set = Arc::new(crate::queue::Set::new(
+            3,
+            None,
+            greycard_render::export::Settings::default(),
+            greycard_render::export::OnExists::Overwrite,
+        ));
+        let frames = (0..3)
+            .map(|i| crate::queue::Frame {
+                source: paths[0].clone(),
+                edit: Edit::default(),
+                version: None,
+                turn: 0,
+                time_shift: 0,
+                seed_blend: false,
+                out: dir.join(format!("beside-{i}.jpg")),
+                moved_from: None,
+            })
+            .collect();
+        worker.send(Job::ExportSet { set, frames });
+        let wait = std::time::Duration::from_secs(120);
+        for i in 0..3 {
+            let (index, done, thread) = rx.recv_timeout(wait).expect("a frame done");
+            assert_eq!(index, i);
+            let crate::queue::Done::Exported { path, .. } = done else {
+                panic!("{free:?}: {done:?}")
+            };
+            assert!(path.is_file(), "said once written");
+            let expected = if beside {
+                "export writer"
+            } else {
+                "greycard worker"
+            };
+            assert_eq!(thread.as_deref(), Some(expected), "{free:?}, frame {i}");
+        }
+        worker.stop();
+        crate::testing::remove_dir_retry(&dir);
+    }
 }
