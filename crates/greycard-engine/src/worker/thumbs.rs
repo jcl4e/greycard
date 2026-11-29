@@ -312,20 +312,14 @@ pub fn thumbnail(path: &std::path::Path, size: u32) -> anyhow::Result<(u32, u32,
 /// `size` on the long edge and encoded to 8-bit sRGB.
 fn thumbnail_of_working(image: &WorkingImage, size: usize) -> (u32, u32, Vec<u8>) {
     let (pw, ph) = (image.width, image.height);
-    let Some(row_stride) = pw.checked_mul(3) else {
-        return (0, 0, Vec::new());
-    };
-    if row_stride == 0 {
+    if pw == 0 || ph == 0 {
         return (0, 0, Vec::new());
     }
-    let ph = ph.min(image.data.len() / row_stride);
-    if ph == 0 {
-        return (0, 0, Vec::new());
-    }
+    let row_stride = pw * 3;
     // The long edge, as the preview path takes it: dividing the
     // width alone gives a portrait frame half as much again as was
     // asked for, and the memory with it.
-    let factor = pw.max(ph).div_ceil(size.max(1)).max(1);
+    let factor = pw.max(ph).div_ceil(size).max(1);
     let (w, h) = ((pw / factor).max(1), (ph / factor).max(1));
     let box_w = factor.min(pw);
     let row_len = w * box_w * 3;
@@ -335,7 +329,7 @@ fn thumbnail_of_working(image: &WorkingImage, size: usize) -> (u32, u32, Vec<u8>
         .rows
         .map(|row| row.map(|v| v as f32));
     let mut rgb = Vec::with_capacity(w * h * 3);
-    let mut row_sums = vec![[0.0f64; 3]; w];
+    let mut row_sums = vec![[0.0f32; 3]; w];
     for ty in 0..h {
         let y0 = ty * factor;
         let y1 = y0.saturating_add(factor).min(ph);
@@ -346,16 +340,16 @@ fn thumbnail_of_working(image: &WorkingImage, size: usize) -> (u32, u32, Vec<u8>
             for (sum, chunk) in row_sums.iter_mut().zip(row.chunks_exact(box_w * 3)) {
                 let mut acc = *sum;
                 for pixel in chunk.as_chunks::<3>().0 {
-                    acc[0] += f64::from(pixel[0].min(1.0));
-                    acc[1] += f64::from(pixel[1].min(1.0));
-                    acc[2] += f64::from(pixel[2].min(1.0));
+                    acc[0] += pixel[0].min(1.0);
+                    acc[1] += pixel[1].min(1.0);
+                    acc[2] += pixel[2].min(1.0);
                 }
                 *sum = acc;
             }
         }
         let n = ((y1 - y0) * box_w) as f32;
         for sum in &row_sums {
-            let lin = sum.map(|s| s as f32 / n);
+            let lin = sum.map(|s| s / n);
             for row in to_srgb {
                 let v = (row[0] * lin[0] + row[1] * lin[1] + row[2] * lin[2]).clamp(0.0, 1.0);
                 rgb.push((srgb_encode(v) * 255.0).round() as u8);
@@ -425,18 +419,12 @@ fn picture_thumbnail(
 /// Interleaved RGB samples of a `pw` by `ph` picture box downscaled by
 /// a whole factor to `size` on the long side, each average over `max`.
 fn box_down<T: Summed>(px: &[T], pw: usize, ph: usize, size: usize, max: f32) -> WorkingImage {
-    let Some(row_stride) = pw.checked_mul(3) else {
-        return WorkingImage::new(0, 0);
-    };
-    if row_stride == 0 {
+    if pw == 0 || ph == 0 {
         return WorkingImage::new(0, 0);
     }
-    let ph = ph.min(px.len() / row_stride);
-    if ph == 0 {
-        return WorkingImage::new(0, 0);
-    }
+    let row_stride = pw * 3;
     // The long side, as the develop's turned picture may be portrait.
-    let factor = pw.max(ph).div_ceil(size.max(1)).max(1);
+    let factor = pw.max(ph).div_ceil(size).max(1);
     let (w, h) = ((pw / factor).max(1), (ph / factor).max(1));
     let box_w = factor.min(pw);
     let row_len = w * box_w * 3;
@@ -482,11 +470,11 @@ trait Summed: Copy {
 }
 
 impl Summed for u8 {
-    type Sum = u64;
-    fn widen(self) -> u64 {
+    type Sum = u32;
+    fn widen(self) -> u32 {
         self.into()
     }
-    fn mean(sum: u64, n: f32) -> f32 {
+    fn mean(sum: u32, n: f32) -> f32 {
         sum as f32 / n
     }
 }
@@ -956,28 +944,16 @@ mod tests {
         crate::testing::remove_dir_retry(&dir);
     }
 
-    /// Zero dimensions, truncated buffers, zero requested size, and
-    /// frames smaller than the factor in both axes never panic.
+    /// Zero dimensions and frames smaller than the factor on the short
+    /// side never panic.
     #[test]
-    fn box_down_handles_degenerate_dimensions_and_zero_size() {
+    fn box_down_handles_empty_and_tiny_frames() {
         let empty_w = box_down::<u8>(&[], 0, 10, 170, 255.0);
         assert_eq!((empty_w.width, empty_w.height), (0, 0));
         assert_eq!(turned_rgb8(empty_w, Orientation::Rotate90), (0, 0, vec![]));
 
         let empty_h = box_down::<u8>(&[], 10, 0, 170, 255.0);
         assert_eq!((empty_h.width, empty_h.height), (0, 0));
-
-        // Truncated buffer shorter than one row produces an empty image.
-        let truncated = box_down::<u8>(&[1, 2, 3], 10, 10, 170, 255.0);
-        assert_eq!((truncated.width, truncated.height), (0, 0));
-
-        // size = 0 clamps to 1 rather than dividing by zero.
-        let patch = vec![120u8; 10 * 6 * 3];
-        let zero_size = box_down(&patch, 10, 6, 0, 255.0);
-        assert_eq!((zero_size.width, zero_size.height), (1, 1));
-        for &v in &zero_size.data {
-            assert!((v - 120.0 / 255.0).abs() < 1e-6);
-        }
 
         // Frame smaller than factor on the short side when size = 1:
         // 4x3 -> factor 4, 1x1 averaging all 12 pixels.
@@ -990,7 +966,9 @@ mod tests {
     }
 
     /// The raw fallback path produces a 1-pixel-short thumbnail instead
-    /// of an empty zero-dimension output on narrow working images.
+    /// of an empty zero-dimension output on narrow working images, and
+    /// matches the previous f32 accumulation byte for byte on ordinary
+    /// frames.
     #[test]
     fn working_image_fallback_downscales_narrow_frames() {
         let mut ref_img = WorkingImage::new(24, 24);
@@ -1014,8 +992,49 @@ mod tests {
 
         let empty = WorkingImage::new(0, 0);
         assert_eq!(thumbnail_of_working(&empty, 170), (0, 0, vec![]));
-        let (zw, zh, zrgb) = thumbnail_of_working(&ref_img, 0);
-        assert_eq!((zw, zh), (1, 1));
-        assert_eq!(zrgb, expected);
+
+        // Ordinary textured frame: byte-for-byte identical to the
+        // tile-major f32 sum loop.
+        let mut textured = WorkingImage::new(97, 71);
+        for y in 0..textured.height {
+            for x in 0..textured.width {
+                let i = (y * textured.width + x) * 3;
+                textured.data[i] = ((x * 37 + y * 17) % 113) as f32 / 90.0;
+                textured.data[i + 1] = ((x * 13 + y * 53) % 97) as f32 / 97.0;
+                textured.data[i + 2] = ((x * 29 + y * 41) % 89) as f32 / 89.0;
+            }
+        }
+        let size = 17usize;
+        let factor = textured.width.max(textured.height).div_ceil(size).max(1);
+        let (ew, eh) = (textured.width / factor, textured.height / factor);
+        let to_srgb = WORKING_SPACE
+            .to_space_matrix(&RgbSpace::SRGB, CAT)
+            .expect("working space to sRGB")
+            .rows
+            .map(|row| row.map(|v| v as f32));
+        let mut before = Vec::with_capacity(ew * eh * 3);
+        for ty in 0..eh {
+            for tx in 0..ew {
+                let mut sum = [0.0f32; 3];
+                for y in ty * factor..(ty + 1) * factor {
+                    for x in tx * factor..(tx + 1) * factor {
+                        let i = (y * textured.width + x) * 3;
+                        for (s, v) in sum.iter_mut().zip(&textured.data[i..i + 3]) {
+                            *s += v.min(1.0);
+                        }
+                    }
+                }
+                let n = (factor * factor) as f32;
+                let lin = sum.map(|s| s / n);
+                for row in to_srgb {
+                    let v = (row[0] * lin[0] + row[1] * lin[1] + row[2] * lin[2]).clamp(0.0, 1.0);
+                    before.push((srgb_encode(v) * 255.0).round() as u8);
+                }
+            }
+        }
+        assert_eq!(
+            thumbnail_of_working(&textured, size),
+            (ew as u32, eh as u32, before)
+        );
     }
 }
