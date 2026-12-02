@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use greycard_core::image::WorkingImage;
-use greycard_edit::look::{Entry, MadeFor, variant_stem};
+use greycard_edit::look::{Entry, FITTED_FOLDER, MadeFor, file_part, variant_stem};
 use greycard_edit::{DisplayCurve, Edit};
 use greycard_match::fit::{LutParams, leave_one_out};
 use greycard_match::register::{NCC_MIN, register_through_grain};
@@ -96,9 +96,10 @@ pub struct Group {
     /// The style's group key: the maker and the style.
     pub style: String,
     pub frames: Vec<Frame>,
-    /// The look the group's table is written under when it is not the
-    /// group's own name: a refit of a look the user renamed, or one
-    /// from before the names were the bodies'.
+    /// The look the group's table is written under, its folder
+    /// included, when a refit named it: one the user renamed or moved,
+    /// or one from before the names were the bodies' and the folder
+    /// [`FITTED_FOLDER`]. None for a run of the match.
     pub look: Option<String>,
 }
 
@@ -107,11 +108,19 @@ impl Group {
         self.frames.iter().filter(|f| f.fixed).count()
     }
 
-    /// The look's name in the store.
+    /// The look the group makes: the one a refit named, its folder
+    /// included, else the body and the style. Where it is kept is
+    /// [`stored_name`].
     pub fn name(&self) -> String {
         self.look
             .clone()
             .unwrap_or_else(|| look_name(&self.camera, &self.maker, &self.style))
+    }
+
+    /// [`Group::name`] as the sheet and its lines say it, without a
+    /// folder.
+    pub fn label(&self) -> String {
+        file_part(&self.name()).to_string()
     }
 
     /// Whether every frame the fit would develop is from one folder:
@@ -627,6 +636,32 @@ pub fn existing_in(store: &Path) -> HashMap<String, Existing> {
         .collect()
 }
 
+/// Where the look of `g` is kept, as the store names it: where a refit
+/// asked; else in [`FITTED_FOLDER`], unless the match's tables for it
+/// are at the top of the store, where it wrote every look before that
+/// folder was, and there are none in the folder. Those are fitted again
+/// where they are, so the edits that name them take the new fit.
+pub(crate) fn stored_name(g: &Group, existing: &HashMap<String, Existing>) -> String {
+    if let Some(look) = &g.look {
+        return look.clone();
+    }
+    let bare = g.name();
+    let in_folder = format!("{FITTED_FOLDER}/{bare}");
+    let fitted = |name: &str| {
+        DisplayCurve::ALL.into_iter().any(|c| {
+            matches!(
+                existing.get(&variant_stem(name, c)),
+                Some(Existing::Fitted { .. })
+            )
+        })
+    };
+    if fitted(&bare) && !fitted(&in_folder) {
+        bare
+    } else {
+        in_folder
+    }
+}
+
 /// Whether a table for `camera`, fitted under `curve`, may be written
 /// over what is in the store where it would go (its look's table for
 /// that curve; another curve's is never where it would go): a fit of
@@ -735,7 +770,7 @@ pub fn plan_chosen(
             if scope == Scope::Library && g.one_folder() {
                 return Plan::Skip(ONE_FOLDER.to_string());
             }
-            let at = existing.get(&variant_stem(&g.name(), curve));
+            let at = existing.get(&variant_stem(&stored_name(g, existing), curve));
             match may_write(at, &g.camera, false, n, curve, replace) {
                 Ok(replaces) => Plan::Fit { replaces },
                 Err(why) => Plan::Skip(why),
@@ -766,7 +801,7 @@ pub fn plan_chosen(
         if groups[donor].camera == g.camera {
             continue;
         }
-        let at = existing.get(&variant_stem(&g.name(), curve));
+        let at = existing.get(&variant_stem(&stored_name(g, existing), curve));
         plans[i] = match may_write(at, &g.camera, true, 0, curve, replace) {
             Ok(replaces) => {
                 needed.push(donor);
@@ -802,7 +837,7 @@ fn makes(g: &Group, name: &str, tables: &[&Entry]) -> bool {
     use greycard_core::lut::declared;
     use greycard_edit::look::key;
     let own = g.name();
-    own == greycard_edit::look::file_part(name)
+    own == file_part(name)
         || tables.iter().any(|e| {
             let titled = e
                 .title
@@ -828,9 +863,7 @@ fn makes(g: &Group, name: &str, tables: &[&Entry]) -> bool {
 pub fn refit_groups(groups: &[Group], name: &str, tables: &[&Entry]) -> Option<Vec<Group>> {
     let target = groups.iter().position(|g| makes(g, name, tables))?;
     let mut g = groups[target].clone();
-    if g.name() != name {
-        g.look = Some(name.to_string());
-    }
+    g.look = Some(name.to_string());
     if g.candidates() >= MIN_FRAMES {
         return Some(vec![g]);
     }
@@ -903,7 +936,7 @@ pub struct GroupResult {
     /// The maker as the style reader names it.
     pub maker: String,
     pub style: String,
-    /// The look's name in the store.
+    /// The look's name, without the folder it is kept in.
     pub name: String,
     pub outcome: Outcome,
     /// Frames developed and not used, and why.
@@ -1459,8 +1492,9 @@ fn radial_lines(model: &Model, kept: &[Kept]) -> Vec<RadialLine> {
         .collect()
 }
 
-/// Write `model` into `dir` as `<name>.cube` for the body of `group`, in
-/// the folder the name says: its title naming the body it was fitted on and the frames the fit
+/// Write `model` into `dir` as `<name>.cube` for the body of `group`,
+/// `name` the look's as the store names it ([`stored_name`]), in the
+/// folder it says: its title naming the body it was fitted on and the frames the fit
 /// used, as before, and its header declaring the display curve the run
 /// developed under, the body and style it is for, and again the body
 /// and frames, so nothing has to be read back out of the title. Written
@@ -1468,6 +1502,7 @@ fn radial_lines(model: &Model, kept: &[Kept]) -> Vec<RadialLine> {
 /// half a table and a crash never leaves one.
 pub(crate) fn write_look(
     dir: &Path,
+    name: &str,
     group: &Group,
     fitted_on: &str,
     frames: usize,
@@ -1475,8 +1510,7 @@ pub(crate) fn write_look(
     model: &Model,
 ) -> std::io::Result<PathBuf> {
     use std::io::Write as _;
-    let name = group.name();
-    let file_name = greycard_edit::look::file_part(&name);
+    let file_name = file_part(name);
     let title = greycard_edit::look::fitted_title(file_name, fitted_on, Some(frames));
     let declared = greycard_edit::look::fitted_declarations(
         curve,
@@ -1490,7 +1524,7 @@ pub(crate) fn write_look(
     let declared: Vec<(&str, &str)> = declared.iter().map(|(k, v)| (*k, v.as_str())).collect();
     // The look's table for this curve, beside any other curve's.
     let stem = variant_stem(file_name, curve);
-    let folder = match greycard_edit::look::folder_part(&name) {
+    let folder = match greycard_edit::look::folder_part(name) {
         Some(under) => greycard_core::profile_folder::join(dir, under)
             .ok_or_else(|| std::io::Error::other(format!("{name:?} is not a look's name")))?,
         None => dir.to_path_buf(),
@@ -1561,7 +1595,7 @@ fn run_with(
         camera: g.camera.clone(),
         maker: g.maker.clone(),
         style: g.style.clone(),
-        name: g.name(),
+        name: g.label(),
         outcome: Outcome::Canceled,
         dropped: Vec::new(),
         left_out: g.left_out(),
@@ -1590,7 +1624,7 @@ fn run_with(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let name = g.name();
+        let name = g.label();
         let mut result = GroupResult {
             camera: g.camera.clone(),
             maker: g.maker.clone(),
@@ -1705,12 +1739,13 @@ fn run_with(
             results[i] = Some(result);
             continue;
         }
+        let stored = stored_name(g, &existing);
         // The store is asked again with the frames the fit really has:
         // the plan counted the candidates, some of which may not have
         // registered.
         let allowed = plans[i].is_fit().then(|| {
             may_write(
-                existing.get(&variant_stem(&name, curve)),
+                existing.get(&variant_stem(&stored, curve)),
                 &g.camera,
                 false,
                 kept.len(),
@@ -1759,7 +1794,8 @@ fn run_with(
             }
             result.radial = radial_lines(&model, &kept);
             result.replaced = replaces;
-            result.outcome = match write_look(store, g, &g.camera, kept.len(), curve, &model) {
+            let written = write_look(store, &stored, g, &g.camera, kept.len(), curve, &model);
+            result.outcome = match written {
                 Ok(path) => {
                     let coupling = model.coupling();
                     tracing::info!(
@@ -1823,7 +1859,8 @@ fn run_with(
             });
             result.radial = radial_lines(model, &kept);
             result.replaced = replaces.clone();
-            result.outcome = match write_look(store, g, from, frames, curve, model) {
+            let stored = stored_name(g, &existing);
+            result.outcome = match write_look(store, &stored, g, from, frames, curve, model) {
                 Ok(_) => Outcome::Borrowed {
                     from: from.clone(),
                     measured,
@@ -2274,7 +2311,7 @@ mod tests {
             results[0].line()
         );
         assert!(!heard.iter().any(|p| matches!(p, Progress::Frame { .. })));
-        assert!(!store.join("Canon EOS R6m2 Faithful.cube").exists());
+        assert!(written(&store).is_empty());
 
         assert_eq!(
             plan_chosen(groups, &HashMap::new(), CH, false, &[], Scope::Folder),
@@ -2312,7 +2349,7 @@ mod tests {
             "{}",
             results[0].line()
         );
-        assert!(store.join("Canon EOS R6m2 Faithful.cube").exists());
+        assert_eq!(written(&store), [at("Canon EOS R6m2 Faithful")]);
         crate::testing::remove_dir_retry(&store);
     }
 
@@ -2397,7 +2434,7 @@ mod tests {
             format!("Canon EOS R6m2 Faithful: {TINTS_GREYS}")
         );
         assert_eq!(heard.last(), Some(&Progress::Done(results[0].clone())));
-        assert!(!store.join("Canon EOS R6m2 Faithful.cube").exists());
+        assert!(written(&store).is_empty());
         crate::testing::remove_dir_retry(&store);
     }
 
@@ -2676,7 +2713,8 @@ mod tests {
     /// A table in `store` as a user would put one there, or as an
     /// earlier run would have written one.
     fn put_table(store: &Path, name: &str, title: &str) {
-        std::fs::create_dir_all(store).unwrap();
+        let path = store.join(format!("{name}.cube"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut text = format!("TITLE \"{title}\"\nLUT_3D_SIZE 2\n");
         for b in 0..2 {
             for g in 0..2 {
@@ -2685,7 +2723,7 @@ mod tests {
                 }
             }
         }
-        std::fs::write(store.join(format!("{name}.cube")), text).unwrap();
+        std::fs::write(path, text).unwrap();
     }
 
     /// A table as an earlier run of this fit wrote one: its line, the
@@ -2706,6 +2744,21 @@ mod tests {
             1,
         );
         std::fs::write(path, text).unwrap();
+    }
+
+    /// A look's name in the folder the match writes in.
+    fn at(name: &str) -> String {
+        format!("{FITTED_FOLDER}/{name}")
+    }
+
+    /// The table files in the store, by path without the extension.
+    fn written(store: &Path) -> Vec<String> {
+        let mut names: Vec<String> = greycard_edit_io::looks::files_in(store)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        names.sort();
+        names
     }
 
     fn title_in(store: &Path, name: &str) -> Option<String> {
@@ -2800,22 +2853,21 @@ mod tests {
         // The store holds two tables, each titled with where it was
         // fitted and from how many frames, and the fitted one renders
         // as the camera does.
-        let listed = greycard_core::lut::list_dir(&store);
-        let titles: Vec<(String, Option<String>)> = listed
-            .iter()
-            .map(|(name, _, info)| (name.clone(), info.as_ref().unwrap().title.clone()))
+        let titles: Vec<(String, Option<String>)> = greycard_edit_io::looks::list_in(&store)
+            .into_iter()
+            .map(|e| (e.name, e.title))
             .collect();
         assert_eq!(
             titles,
             [
                 (
-                    "Canon EOS R5m2 Faithful".to_string(),
+                    at("Canon EOS R5m2 Faithful"),
                     Some(
                         "Canon EOS R5m2 Faithful (fitted on Canon EOS R6m2, 24 frames)".to_string()
                     )
                 ),
                 (
-                    "Canon EOS R6m2 Faithful".to_string(),
+                    at("Canon EOS R6m2 Faithful"),
                     Some(
                         "Canon EOS R6m2 Faithful (fitted on Canon EOS R6m2, 24 frames)".to_string()
                     )
@@ -2823,7 +2875,8 @@ mod tests {
             ]
         );
         let table =
-            greycard_core::lut::Lut3d::load(&store.join("Canon EOS R6m2 Faithful.cube")).unwrap();
+            greycard_core::lut::Lut3d::load(&store.join("fitted/Canon EOS R6m2 Faithful.cube"))
+                .unwrap();
         assert_eq!(table.size, greycard_match::LUT_SIZE);
         // The table does to a color what the camera does: a node
         // inside the data, red fastest.
@@ -2920,11 +2973,7 @@ mod tests {
             .filter(|p| matches!(p, Progress::Frame { index, .. } if *index > 0))
             .count();
         assert_eq!(developed, 24);
-        let names: Vec<String> = greycard_core::lut::list_dir(&store)
-            .into_iter()
-            .map(|(n, _, _)| n)
-            .collect();
-        assert_eq!(names, ["Canon EOS R6m2 Faithful"]);
+        assert_eq!(written(&store), [at("Canon EOS R6m2 Faithful")]);
         crate::testing::remove_dir_retry(&store);
 
         // The donor unchecked, its borrower checked: the borrower's
@@ -2944,11 +2993,7 @@ mod tests {
             .filter(|p| matches!(p, Progress::Frame { index, .. } if *index > 0))
             .count();
         assert_eq!(developed, 24 + 5);
-        let names: Vec<String> = greycard_core::lut::list_dir(&store)
-            .into_iter()
-            .map(|(n, _, _)| n)
-            .collect();
-        assert_eq!(names, ["Canon EOS R5m2 Faithful"]);
+        assert_eq!(written(&store), [at("Canon EOS R5m2 Faithful")]);
         crate::testing::remove_dir_retry(&store);
     }
 
@@ -3058,7 +3103,7 @@ mod tests {
                     })
                 },
             );
-            let written = greycard_core::lut::list_dir(&store).len();
+            let written = written(&store).len();
             crate::testing::remove_dir_retry(&store);
             (results, heard, written)
         };
@@ -3187,14 +3232,14 @@ mod tests {
         let (results, _) = run_synthetic_under(&groups, &store, DisplayCurve::Agx, false, &[]);
         assert!(matches!(results[0].outcome, Outcome::Fitted { .. }));
         let read = |name: &str| {
-            greycard_core::lut::Lut3d::load(&store.join(format!("{name}.cube")))
+            greycard_core::lut::Lut3d::load(&store.join(format!("{}.cube", at(name))))
                 .unwrap()
                 .comments
         };
         // Under AgX each look's table goes beside its own file, as its
         // AgX variant.
         let own = read("Canon EOS R6m2 Faithful.agx");
-        assert!(!store.join("Canon EOS R6m2 Faithful.cube").exists());
+        assert!(!written(&store).contains(&at("Canon EOS R6m2 Faithful")));
         assert!(greycard_edit::look::is_fitted(&own));
         assert_eq!(declared(&own, key::DISPLAY_CURVE), Some("agx"));
         assert_eq!(declared(&own, key::MAKE), Some("Canon"));
@@ -3211,7 +3256,7 @@ mod tests {
         // The store reads the header back, not the title.
         let existing = existing_in(&store);
         assert_eq!(
-            existing.get("Canon EOS R5m2 Faithful.agx"),
+            existing.get(&at("Canon EOS R5m2 Faithful.agx")),
             Some(&Existing::Fitted {
                 on: "Canon EOS R6m2".into(),
                 frames: Some(22),
@@ -3224,26 +3269,21 @@ mod tests {
         // name, a table per curve.
         let p = plan(&groups, &existing, CH, false);
         assert_eq!(p[0], Plan::Fit { replaces: None });
-        let before = std::fs::read(store.join("Canon EOS R6m2 Faithful.agx.cube")).unwrap();
+        let before = std::fs::read(store.join("fitted/Canon EOS R6m2 Faithful.agx.cube")).unwrap();
         let (results, _) = run_synthetic(&groups, &store, false, &[]);
         assert!(matches!(results[0].outcome, Outcome::Fitted { .. }));
         assert!(matches!(results[1].outcome, Outcome::Borrowed { .. }));
         assert_eq!(
-            std::fs::read(store.join("Canon EOS R6m2 Faithful.agx.cube")).unwrap(),
+            std::fs::read(store.join("fitted/Canon EOS R6m2 Faithful.agx.cube")).unwrap(),
             before
         );
-        let mut files: Vec<String> = greycard_core::lut::list_dir(&store)
-            .into_iter()
-            .map(|(stem, _, _)| stem)
-            .collect();
-        files.sort();
         assert_eq!(
-            files,
+            written(&store),
             [
-                "Canon EOS R5m2 Faithful",
-                "Canon EOS R5m2 Faithful.agx",
-                "Canon EOS R6m2 Faithful",
-                "Canon EOS R6m2 Faithful.agx",
+                at("Canon EOS R5m2 Faithful"),
+                at("Canon EOS R5m2 Faithful.agx"),
+                at("Canon EOS R6m2 Faithful"),
+                at("Canon EOS R6m2 Faithful.agx"),
             ]
         );
         assert_eq!(
@@ -3251,12 +3291,9 @@ mod tests {
             MadeFor::Curve(CH)
         );
         // And the look list reads them as two looks of two tables.
-        let entries: Vec<Entry> = greycard_core::lut::list_dir(&store)
-            .into_iter()
-            .map(|(stem, path, info)| greycard_edit::look::entry_of(&stem, path, info.unwrap()))
-            .collect();
+        let entries = greycard_edit_io::looks::list_in(&store);
         assert_eq!(
-            greycard_edit::look::curves_of(&entries, "Canon EOS R6m2 Faithful"),
+            greycard_edit::look::curves_of(&entries, &at("Canon EOS R6m2 Faithful")),
             [CH, DisplayCurve::Agx]
         );
         crate::testing::remove_dir_retry(&store);
@@ -3462,14 +3499,14 @@ mod tests {
         // user's too: only the line says the match wrote a table.
         put_table(
             &store,
-            "Canon EOS R6m2 Faithful",
+            &at("Canon EOS R6m2 Faithful"),
             "Canon EOS R6m2 Faithful (fitted on Canon EOS R6m2, 10 frames)",
         );
         assert_eq!(
-            existing_in(&store).get("Canon EOS R6m2 Faithful"),
+            existing_in(&store).get(&at("Canon EOS R6m2 Faithful")),
             Some(&Existing::Own)
         );
-        put_table(&store, "Canon EOS R6m2 Faithful", "My Faithful");
+        put_table(&store, &at("Canon EOS R6m2 Faithful"), "My Faithful");
         let groups = vec![synthetic_group("Canon EOS R6m2", "Canon Faithful", 22)];
         let p = plan(&groups, &existing_in(&store), CH, false);
         assert!(
@@ -3480,7 +3517,7 @@ mod tests {
         assert!(matches!(&results[0].outcome, Outcome::Skipped(_)));
         assert!(!heard.iter().any(|p| matches!(p, Progress::Frame { .. })));
         assert_eq!(
-            title_in(&store, "Canon EOS R6m2 Faithful").as_deref(),
+            title_in(&store, &at("Canon EOS R6m2 Faithful")).as_deref(),
             Some("My Faithful")
         );
         let p = plan(&groups, &existing_in(&store), CH, true);
@@ -3493,9 +3530,126 @@ mod tests {
             results[0].line()
         );
         assert_eq!(
+            title_in(&store, &at("Canon EOS R6m2 Faithful")).as_deref(),
+            Some("Canon EOS R6m2 Faithful (fitted on Canon EOS R6m2, 22 frames)")
+        );
+        crate::testing::remove_dir_retry(&store);
+    }
+
+    /// A table of the user's own at the top of the store, under the name
+    /// a body's look has, is not where the match writes and is left as it
+    /// is, with replace on too; the fitted one goes in its folder.
+    #[test]
+    fn a_users_own_table_at_the_top_is_not_in_the_way() {
+        let store = scratch_store("own-top");
+        put_table(&store, "Canon EOS R6m2 Faithful", "My Faithful");
+        let groups = vec![synthetic_group("Canon EOS R6m2", "Canon Faithful", 22)];
+        for replace in [false, true] {
+            let (results, _) = run_synthetic(&groups, &store, replace, &[]);
+            assert!(
+                matches!(results[0].outcome, Outcome::Fitted { .. }),
+                "{results:?}"
+            );
+            assert_eq!(results[0].replaced, None);
+            assert_eq!(
+                title_in(&store, "Canon EOS R6m2 Faithful").as_deref(),
+                Some("My Faithful")
+            );
+        }
+        assert_eq!(
+            written(&store),
+            [
+                "Canon EOS R6m2 Faithful".to_string(),
+                at("Canon EOS R6m2 Faithful")
+            ]
+        );
+        crate::testing::remove_dir_retry(&store);
+    }
+
+    /// Where a group's look is kept: in the match's folder; at the top
+    /// when the match's tables for it are there and not in the folder,
+    /// whichever curve they are for; where a refit asked, whatever is
+    /// where. The group's label says no folder.
+    #[test]
+    fn a_look_is_kept_in_the_folder_unless_it_is_at_the_top_already() {
+        let mut g = synthetic_group("Canon EOS R6m2", "Canon Faithful", 1);
+        let bare = "Canon EOS R6m2 Faithful";
+        let fitted = |made_for| Existing::Fitted {
+            on: "Canon EOS R6m2".into(),
+            frames: Some(22),
+            made_for,
+            fit: FIT_VERSION,
+        };
+        let agx = || fitted(MadeFor::Curve(DisplayCurve::Agx));
+        let in_store = |files: &[(&str, Existing)]| -> HashMap<String, Existing> {
+            files
+                .iter()
+                .map(|(n, e)| (n.to_string(), e.clone()))
+                .collect()
+        };
+        assert_eq!(stored_name(&g, &in_store(&[])), at(bare));
+        let top = in_store(&[("Canon EOS R6m2 Faithful.agx", agx())]);
+        assert_eq!(stored_name(&g, &top), bare);
+        let own = in_store(&[(bare, Existing::Own)]);
+        assert_eq!(stored_name(&g, &own), at(bare));
+        let both = in_store(&[
+            (bare, fitted(MadeFor::Curve(CH))),
+            ("fitted/Canon EOS R6m2 Faithful.agx", agx()),
+        ]);
+        assert_eq!(stored_name(&g, &both), at(bare));
+        g.look = Some(bare.to_string());
+        assert_eq!(stored_name(&g, &both), bare);
+        g.look = Some("Mine/My R6".into());
+        assert_eq!(stored_name(&g, &both), "Mine/My R6");
+        assert_eq!((g.name(), g.label()), ("Mine/My R6".into(), "My R6".into()));
+    }
+
+    /// A look an earlier greycard wrote at the top is fitted again in
+    /// place, a table for another curve beside it, and nothing of it is
+    /// written in the folder: the edits that name it take the new fit.
+    #[test]
+    fn a_look_at_the_top_is_fitted_again_in_place() {
+        let store = scratch_store("top");
+        put_fitted_by(
+            &store,
+            "Canon EOS R6m2 Faithful",
+            "Canon EOS R6m2 Faithful (fitted on Canon EOS R6m2, 10 frames)",
+            None,
+        );
+        let groups = vec![synthetic_group("Canon EOS R6m2", "Canon Faithful", 22)];
+        for curve in [CH, DisplayCurve::Agx] {
+            let (results, _) = run_synthetic_under(&groups, &store, curve, false, &[]);
+            assert!(
+                matches!(results[0].outcome, Outcome::Fitted { .. }),
+                "{results:?}"
+            );
+        }
+        assert_eq!(
+            written(&store),
+            ["Canon EOS R6m2 Faithful", "Canon EOS R6m2 Faithful.agx"]
+        );
+        assert_eq!(
             title_in(&store, "Canon EOS R6m2 Faithful").as_deref(),
             Some("Canon EOS R6m2 Faithful (fitted on Canon EOS R6m2, 22 frames)")
         );
+        crate::testing::remove_dir_retry(&store);
+    }
+
+    /// A refit of a look in the match's folder writes there, its line
+    /// naming the look without the folder.
+    #[test]
+    fn a_refit_of_a_look_in_the_folder_stays_in_it() {
+        let store = scratch_store("refit-folder");
+        let groups = vec![synthetic_group("Canon EOS R6m2", "Canon Faithful", 22)];
+        run_synthetic(&groups, &store, false, &[]);
+        let name = at("Canon EOS R6m2 Faithful");
+        let tables = greycard_edit_io::looks::list_in(&store);
+        let tables: Vec<&Entry> = tables.iter().collect();
+        let refit = refit_groups(&groups, &name, &tables).unwrap();
+        let (results, _) = run_synthetic_under(&refit, &store, DisplayCurve::Agx, false, &[]);
+        assert_eq!(results[0].name, "Canon EOS R6m2 Faithful");
+        assert_eq!(written(&store), [name.clone(), format!("{name}.agx")]);
+        assert_eq!(tables[0].label(), "Canon EOS R6m2 Faithful");
         crate::testing::remove_dir_retry(&store);
     }
 
@@ -3595,7 +3749,7 @@ mod tests {
         );
         assert!(counts.windows(2).all(|w| w[1].1 >= w[0].1), "{counts:?}");
         assert_eq!(counts.last(), Some(&(46, 46, 46, 46)));
-        assert!(store.join("Canon EOS R6m2 Faithful.cube").exists());
+        assert_eq!(written(&store), [at("Canon EOS R6m2 Faithful")]);
         crate::testing::remove_dir_retry(&store);
     }
 
@@ -3634,7 +3788,7 @@ mod tests {
             frames_heard(&heard).last(),
             Some(&(tried, tried, tried, tried))
         );
-        assert!(!store.join("Canon EOS R6m2 Faithful.cube").exists());
+        assert!(written(&store).is_empty());
         crate::testing::remove_dir_retry(&store);
     }
 
@@ -3735,7 +3889,7 @@ mod tests {
             results[3]
         );
         assert_eq!(
-            title_in(&store, "Canon EOS R5m2 Faithful").as_deref(),
+            title_in(&store, &at("Canon EOS R5m2 Faithful")).as_deref(),
             Some("Canon EOS R5m2 Faithful (fitted on Canon EOS R6m2, 23 frames)")
         );
         crate::testing::remove_dir_retry(&store);

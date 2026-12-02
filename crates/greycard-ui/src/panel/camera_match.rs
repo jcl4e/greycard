@@ -352,7 +352,7 @@ pub(crate) fn group_line(g: &Group, plan: &Plan) -> String {
     let mut out = tr!(
         "{name}: {n} frame, {fixed} with the adaptive settings off"
             | "{name}: {n} frames, {fixed} with the adaptive settings off" % n,
-        name = g.name(),
+        name = g.label(),
         fixed = g.fixed()
     );
     match plan {
@@ -504,7 +504,7 @@ fn show(st: &State, app: &App) {
                 .zip(&plans)
                 .zip(&chosen)
                 .map(|((g, p), &checked)| MatchGroup {
-                    name: g.name().into(),
+                    name: g.label().into(),
                     text: format!("{}{}", group_line(g, p), donor_note(p, &chosen)).into(),
                     checked,
                 })
