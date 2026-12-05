@@ -654,4 +654,24 @@ mod tests {
         assert_eq!(got, (0..20).map(|i| i * 2).collect::<Vec<_>>());
         assert_eq!(most.load(Ordering::SeqCst), 3, "three out at most");
     }
+
+    /// A read that panics after it was given up on leaves the share
+    /// asked again, not stalled for the rest of the run.
+    #[test]
+    fn a_read_that_panics_after_it_was_given_up_on_leaves_the_share_free() {
+        let f = far(10_000, 1, "/far-tests/panic");
+        let (let_go, held) = mpsc::channel::<()>();
+        let later = f.later(move || {
+            let _ = held.recv();
+            panic!("a read that died");
+        });
+        f.abandon(later);
+        assert!(f.stalled());
+        let_go.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while f.stalled() {
+            assert!(Instant::now() < until, "the dead read let go its count");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
