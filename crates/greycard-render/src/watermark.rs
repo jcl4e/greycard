@@ -443,10 +443,36 @@ pub fn system_font() -> Result<Arc<Face>> {
     .context("no sans-serif font on this system for the watermark's text")
 }
 
+/// The first of a fallback chain that draws, in the chain's order.
+fn first_drawing<T>(
+    chain: impl IntoIterator<Item = T>,
+    draws: impl FnMut(&T) -> bool,
+) -> Option<T> {
+    chain.into_iter().find(draws)
+}
+
+/// A family's face, loaded once per session: a character no family
+/// draws walks the whole chain, and must not read every file again for
+/// the next such character.
+fn family_face(collection: &mut fontique::Collection, id: fontique::FamilyId) -> Option<Arc<Face>> {
+    type ByFamily = HashMap<fontique::FamilyId, Option<Arc<Face>>>;
+    static FAMILIES: OnceLock<Mutex<ByFamily>> = OnceLock::new();
+    let families = FAMILIES.get_or_init(Default::default);
+    if let Some(known) = families.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        return known.clone();
+    }
+    let face = load_family(collection, id).map(Arc::new);
+    families
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, face.clone());
+    face
+}
+
 /// The system's fallback for `c`'s script, when it draws `c`: the
-/// family fontique's fallback chain (fontconfig, Core Text,
-/// DirectWrite) names for the script. Remembered by script and
-/// character.
+/// first family fontique's fallback chain (fontconfig, Core Text,
+/// DirectWrite) names for the script that loads and draws it.
+/// Remembered by script and character.
 fn fallback_font(c: char) -> Option<Arc<Face>> {
     use unicode_script::UnicodeScript;
     // Remembered by script and character: `©`, `★` and `→` are common
@@ -470,11 +496,8 @@ fn fallback_font(c: char) -> Option<Arc<Face>> {
                 let raw: [u8; 4] = script.as_bytes().try_into().expect("a four-letter script");
                 let key = fontique::Script::from_bytes(raw);
                 let ids: Vec<_> = col.fallback_families(key).collect();
-                // The first family that both loads and draws `c`.
-                ids.into_iter()
-                    .filter_map(|id| load_family(&mut col, id))
-                    .find(|f| f.draws(c))
-                    .map(Arc::new)
+                let chain = ids.into_iter().filter_map(|id| family_face(&mut col, id));
+                first_drawing(chain, |f| f.draws(c))
             };
             cache
                 .lock()
@@ -651,6 +674,23 @@ pub(crate) mod tests {
             }
             Err(e) => eprintln!("skipped the fallback half: {e}"),
         }
+    }
+
+    #[test]
+    fn the_first_family_that_draws_is_chosen_not_the_first_that_loads() {
+        // Faces as the characters they draw: the chain's first family
+        // lacks `★`, a later one has it.
+        let chain = ["abc", "★", "★x"];
+        assert_eq!(first_drawing(chain, |f| f.contains('★')), Some("★"));
+        assert_eq!(first_drawing(chain, |f| f.contains('x')), Some("★x"));
+        assert_eq!(first_drawing(chain, |f| f.contains('z')), None);
+        // The chain is walked lazily: nothing past the match is loaded.
+        let mut looked = 0;
+        first_drawing(chain, |f| {
+            looked += 1;
+            f.contains('a')
+        });
+        assert_eq!(looked, 1);
     }
 
     #[test]
