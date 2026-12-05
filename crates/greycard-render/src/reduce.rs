@@ -116,4 +116,37 @@ mod tests {
         }
         assert_eq!(reduce(&image, 1).data, image.data);
     }
+
+    #[test]
+    fn a_thin_picture_is_averaged_over_the_pixels_it_has() {
+        // We reduce a 3x2 picture of one grey by 4: no whole block fits,
+        // so the one output pixel is that grey, not a darker one.
+        let image = WorkingImage {
+            width: 3,
+            height: 2,
+            data: vec![0.5; 3 * 2 * 3],
+        };
+        let r = reduce(&image, 4);
+        assert_eq!((r.width, r.height), (1, 1));
+        assert!(r.data.iter().all(|v| (v - 0.5).abs() < 1e-6), "{:?}", r.data);
+        // The same picture as halves: a factor of zero does not divide
+        // by zero, and a width under the factor still gives one column.
+        let mut halves = Vec::new();
+        for _ in 0..3 * 2 {
+            for c in 0..4 {
+                let v = if c == 3 { 1.0 } else { 0.5 };
+                halves.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+            }
+        }
+        let mut out = Vec::new();
+        reduce_halves(&halves, 3, 0, &mut out);
+        assert_eq!(out.len(), 3 * 2 * 3);
+        let mut out = Vec::new();
+        reduce_halves(&halves, 3, 4, &mut out);
+        assert!(out.is_empty());
+        let mut out = Vec::new();
+        reduce_halves(&halves, 3, 2, &mut out);
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|v| (v - 0.5).abs() < 1e-3), "{out:?}");
+    }
 }
