@@ -128,7 +128,11 @@ mod tests {
         };
         let r = reduce(&image, 4);
         assert_eq!((r.width, r.height), (1, 1));
-        assert!(r.data.iter().all(|v| (v - 0.5).abs() < 1e-6), "{:?}", r.data);
+        assert!(
+            r.data.iter().all(|v| (v - 0.5).abs() < 1e-6),
+            "{:?}",
+            r.data
+        );
         // The same picture as halves: a factor of zero does not divide
         // by zero, and a width under the factor still gives one column.
         let mut halves = Vec::new();
