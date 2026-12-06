@@ -407,27 +407,27 @@ fn move_into(
                 Err(e) => {
                     tracing::warn!("{}: not moved with its raw: {e}", c.display());
                     moved.companions_left.push((c.clone(), e.to_string()));
-                    left.push(c.clone());
+                    // Gone rather than stayed: nothing is left for its
+                    // sidecars to stay with, so they travel as before.
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        left.push(c.clone());
+                    }
                 }
             }
         }
-        // A companion that stayed takes its sidecars with it, or it is
-        // left an orphan without its metadata: what answers to it —
-        // its `.gcd`, its XMPs, the asides beside them, and the short
-        // XMP the pair shares — is not moved. The raw keeps its own.
+        // A companion that stayed takes its own sidecars with it, or it
+        // is left an orphan without its metadata: its `.gcd`, its XMPs
+        // and the asides beside them are not moved. The short XMP the
+        // pair shares is not among them: it is the pair's, the raw's
+        // rating lives in it, and the raw is the one that moves.
         let mut stays: Vec<PathBuf> = Vec::new();
-        if !left.is_empty() {
-            if let Some(shared) = &shared {
-                stays.push(shared.clone());
+        for c in &left {
+            if let Some(gcd) = greycard_edit::Sidecar::find(c) {
+                stays.push(gcd.clone());
+                let names = gcd.parent().map_or(&[][..], |d| folders.names(d));
+                stays.extend(greycard_edit::asides_among(&gcd, names));
             }
-            for c in &left {
-                if let Some(gcd) = greycard_edit::Sidecar::find(c) {
-                    stays.push(gcd.clone());
-                    let names = gcd.parent().map_or(&[][..], |d| folders.names(d));
-                    stays.extend(greycard_edit::asides_among(&gcd, names));
-                }
-                stays.extend(greycard_edit_io::xmp::paths_of(c));
-            }
+            stays.extend(greycard_edit_io::xmp::paths_of(c));
         }
         // An orphan under the placement the frame's own sidecar does
         // not take goes, so it cannot shadow it; one under the same
