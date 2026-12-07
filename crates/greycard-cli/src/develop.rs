@@ -19,7 +19,9 @@ use greycard_core::develop::nlm::{DEFAULT_CENTER_WEIGHT, DEFAULT_SEARCH, NlmOpti
 use greycard_core::develop::noise::MID_GREY;
 use greycard_core::develop::segments::SegmentOptions;
 use greycard_core::develop::sharpen;
-use greycard_core::develop::{apply_dng_warps, apply_gains_rgb, finish, prepare};
+use greycard_core::develop::{
+    apply_dng_warps, apply_gains_rgb, finish, prepare, prepare_unclipped,
+};
 use greycard_core::dng::{Compression, LinearDngOptions, write_linear_dng};
 use greycard_core::output::{OnExists, Resolved};
 use greycard_core::raw::{Orientation, SensorLayout};
@@ -530,14 +532,17 @@ fn load_learned(
 /// The engine's develop with the learned denoiser in place of the
 /// demosaic and the profiled denoise: a tier's network for the frame's
 /// mosaic, Bayer or X-Trans, or the file named. With `want_camera`, the
-/// denoiser's answer is also handed back in camera space — the file's
-/// warps in, the white balance's gains divided out, clipped — as
-/// [`demosaic`] ends, for the linear DNG to write.
+/// linear DNG's picture is made too, from samples prepared unclipped and
+/// without highlight reconstruction — the camera's data plus the denoise
+/// and nothing else. With `also_display`, the display develop runs as it
+/// is and the DNG's samples take a second prepare and run; with `--dng`
+/// alone they are the only ones.
 fn develop_learned(
     frame: &RawFrame,
     settings: &DevelopSettings,
     (path, model): &(PathBuf, Option<&'static greycard_ai::Model>),
     want_camera: bool,
+    also_display: bool,
 ) -> Result<(greycard_core::develop::Developed, Option<CameraImage>)> {
     // Before the model is loaded or the frame prepared: a tier has a
     // network for a 2x2 Bayer mosaic and one for X-Trans, and nothing
@@ -581,72 +586,111 @@ fn develop_learned(
         denoiser.label(),
         start.elapsed().as_secs_f32()
     );
-    let prepared = prepare(frame, settings, true)?;
-    let pattern = prepared
-        .pattern
-        .as_ref()
-        .context("the learned denoiser needs a mosaic")?;
-    let noise = prepared
-        .noise_model()
-        .context("the learned denoiser needs the frame's noise model")?;
     let tiling = denoiser.tiling();
-    let cache = model.and_then(|m| match greycard_ai::DenoiseCache::user() {
-        Ok(cache) => Some((cache, greycard_ai::DenoiseCache::key(m, tiling, &prepared))),
-        Err(e) => {
-            tracing::warn!("no cache for the denoiser's answer: {e}");
-            None
-        }
-    });
-    let start = std::time::Instant::now();
-    let rgb = match cache.as_ref().and_then(|(c, k)| c.read(*k, &prepared)) {
-        Some(rgb) => {
-            tracing::info!(
-                "learned denoiser's answer from the cache in {:.1} s",
-                start.elapsed().as_secs_f32()
-            );
-            rgb
-        }
-        None => {
-            let rgb = denoiser.run(
-                &prepared.samples,
-                prepared.width,
-                prepared.height,
-                pattern,
-                &noise,
-                tiling,
-            )?;
-            tracing::info!(
-                "learned denoiser ran in {:.1} s",
-                start.elapsed().as_secs_f32()
-            );
-            if let Some((c, k)) = &cache {
-                match c.write(*k, frame, &prepared, &rgb) {
-                    Ok(()) => {
-                        tracing::info!("the denoiser's answer kept in {}", c.path(*k).display())
-                    }
-                    Err(e) => tracing::warn!("not kept: {e}"),
-                }
+    // The answer for one prepare: from the cache when it is there, else
+    // the network's, kept for the next run. The key covers the prepare,
+    // so the DNG's unclipped samples are a run of their own.
+    let mut answer = |prepared: &greycard_core::develop::Prepared| -> Result<Vec<f32>> {
+        let pattern = prepared
+            .pattern
+            .as_ref()
+            .context("the learned denoiser needs a mosaic")?;
+        let noise = prepared
+            .noise_model()
+            .context("the learned denoiser needs the frame's noise model")?;
+        let cache = model.and_then(|m| match greycard_ai::DenoiseCache::user() {
+            Ok(cache) => Some((cache, greycard_ai::DenoiseCache::key(m, tiling, prepared))),
+            Err(e) => {
+                tracing::warn!("no cache for the denoiser's answer: {e}");
+                None
             }
-            rgb
-        }
+        });
+        let start = std::time::Instant::now();
+        Ok(
+            match cache.as_ref().and_then(|(c, k)| c.read(*k, prepared)) {
+                Some(rgb) => {
+                    tracing::info!(
+                        "learned denoiser's answer from the cache in {:.1} s",
+                        start.elapsed().as_secs_f32()
+                    );
+                    rgb
+                }
+                None => {
+                    let rgb = denoiser.run(
+                        &prepared.samples,
+                        prepared.width,
+                        prepared.height,
+                        pattern,
+                        &noise,
+                        tiling,
+                    )?;
+                    tracing::info!(
+                        "learned denoiser ran in {:.1} s",
+                        start.elapsed().as_secs_f32()
+                    );
+                    if let Some((c, k)) = &cache {
+                        match c.write(*k, frame, prepared, &rgb) {
+                            Ok(()) => {
+                                tracing::info!(
+                                    "the denoiser's answer kept in {}",
+                                    c.path(*k).display()
+                                )
+                            }
+                            Err(e) => tracing::warn!("not kept: {e}"),
+                        }
+                    }
+                    rgb
+                }
+            },
+        )
     };
-    // The camera-space picture of the same answer, when a linear DNG
-    // is written: warps in, gains back out, clipped, as `demosaic`
-    // ends — so the DNG is the picture the develop made, not another.
-    let camera = if want_camera {
-        let (w, h) = (prepared.width, prepared.height);
-        let gains = prepared.gains;
-        let mut rgb = rgb.clone();
-        apply_dng_warps(frame, &mut rgb, w, h, 1);
-        apply_gains_rgb(&mut rgb, gains.map(|g| 1.0 / g));
-        for s in &mut rgb {
-            *s = s.clamp(0.0, 1.0);
-        }
-        Some(CameraImage::from_data(w, h, rgb)?)
+    // The DNG's samples: the camera's own, plus the denoise and nothing
+    // else — no highlight reconstruction, no measured CA, no clip, as
+    // [`demosaic`] reads them.
+    let dng_settings = DevelopSettings {
+        highlights: HighlightMode::Clip,
+        chromatic_aberration: None,
+        ..settings.clone()
+    };
+    let (developed, camera) = if want_camera && !also_display {
+        // --dng alone: one prepare, one run, on the unclipped samples.
+        let prepared = prepare_unclipped(frame, &dng_settings, true)?;
+        let rgb = answer(&prepared)?;
+        let camera = camera_image(frame, &prepared, &rgb)?;
+        (finish(prepared, rgb, None, None, settings)?, Some(camera))
     } else {
-        None
+        let prepared = prepare(frame, settings, true)?;
+        let rgb = answer(&prepared)?;
+        // A DNG beside other outputs: the display develop as it is, and
+        // a second run on the unclipped samples for the DNG alone.
+        let camera = if want_camera {
+            let dng_prepared = prepare_unclipped(frame, &dng_settings, true)?;
+            let dng_rgb = answer(&dng_prepared)?;
+            Some(camera_image(frame, &dng_prepared, &dng_rgb)?)
+        } else {
+            None
+        };
+        (finish(prepared, rgb, None, None, settings)?, camera)
     };
-    Ok((finish(prepared, rgb, None, None, settings)?, camera))
+    Ok((developed, camera))
+}
+
+/// The linear DNG's camera-space picture of a denoiser's answer: the
+/// file's warps in, the white balance's gains back out, a saturated
+/// sample at 1.0 in its own channel — as [`demosaic`] ends.
+fn camera_image(
+    frame: &RawFrame,
+    prepared: &greycard_core::develop::Prepared,
+    rgb: &[f32],
+) -> Result<CameraImage> {
+    let (w, h) = (prepared.width, prepared.height);
+    let mut rgb = rgb.to_vec();
+    apply_dng_warps(frame, &mut rgb, w, h, 1);
+    apply_gains_rgb(&mut rgb, prepared.gains.map(|g| 1.0 / g));
+    for s in &mut rgb {
+        *s = s.clamp(0.0, 1.0);
+    }
+    Ok(CameraImage::from_data(w, h, rgb)?)
 }
 
 /// The camera profile a run asks for: nothing for the file's own, a
@@ -1183,7 +1227,13 @@ fn run_develop(
         ..settings.clone()
     };
     let (mut developed, camera) = match ai_denoise {
-        Some(model) => develop_learned(&frame, settings, model, targets.dng.is_some()),
+        Some(model) => develop_learned(
+            &frame,
+            settings,
+            model,
+            targets.dng.is_some(),
+            targets.preview.is_some() || targets.tiff.is_some() || targets.dehaze_map.is_some(),
+        ),
         None => develop(&frame, settings)
             .map(|d| (d, None))
             .map_err(anyhow::Error::from),
