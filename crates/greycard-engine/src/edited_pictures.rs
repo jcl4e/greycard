@@ -819,7 +819,13 @@ impl Edited {
 
     /// The key this frame was last shown under, when one was found.
     fn shown_key(&self, frame: &Key) -> Option<u64> {
-        match self.wants().get(frame) {
+        Self::shown_key_in(&self.wants(), frame)
+    }
+
+    /// The same, on a `wants` already locked, for a check-and-set that
+    /// holds one lock throughout.
+    fn shown_key_in(wants: &HashMap<Key, Held>, frame: &Key) -> Option<u64> {
+        match wants.get(frame) {
             Some(Held {
                 want: Want::Key(k), ..
             }) => Some(*k),
@@ -834,12 +840,15 @@ impl Edited {
     /// another copy of the same content may show its own. Whether that
     /// changed what it shows.
     pub fn settle_key(&self, frame: &Key, hash: &str, key: u64, iso: Iso) -> bool {
-        let was = self.shown_key(frame);
-        if let Some(old) = was.filter(|&old| old != key && !self.wanted_elsewhere(frame, old)) {
-            self.remove_key(hash, old);
-        }
-        let row = self.wants().get(frame).and_then(|h| h.row);
-        self.wants().insert(
+        // The whole check-and-set under one lock: with the lookups and
+        // the insert in separate ones, a version of the same file
+        // settled in between would have its `Held` overwritten here,
+        // and its key's pictures taken out while it shows them.
+        let mut wants = self.wants();
+        let was = Self::shown_key_in(&wants, frame);
+        let stale = was.filter(|&old| old != key && !Self::wanted_elsewhere_in(&wants, frame, old));
+        let row = wants.get(frame).and_then(|h| h.row);
+        wants.insert(
             frame.clone(),
             Held {
                 want: Want::Key(key),
@@ -848,6 +857,10 @@ impl Edited {
                 hint: Some(key),
             },
         );
+        drop(wants);
+        if let Some(old) = stale {
+            self.remove_key(hash, old);
+        }
         was != Some(key)
     }
 
@@ -861,7 +874,13 @@ impl Edited {
     /// key (its pictures are under its own hash), are no reason to keep
     /// ours.
     fn wanted_elsewhere(&self, frame: &Key, key: u64) -> bool {
-        self.wants()
+        Self::wanted_elsewhere_in(&self.wants(), frame, key)
+    }
+
+    /// The same, on a `wants` already locked, for a check-and-set that
+    /// holds one lock throughout.
+    fn wanted_elsewhere_in(wants: &HashMap<Key, Held>, frame: &Key, key: u64) -> bool {
+        wants
             .iter()
             .any(|(other, held)| other != frame && other.path == frame.path && held.may_show(key))
     }
@@ -2379,6 +2398,65 @@ pub mod tests {
             edited.shows_offline(&Key::file("/x/IMG_0002.CR3")),
             Shows::Newest,
             "the file's own is held apart"
+        );
+    }
+
+    /// `settle_key` settles what it shows and keeps the row's guess:
+    /// the key's `Held` over the frame's, and a second settle of the
+    /// same key is no change.
+    #[test]
+    fn settle_key_keeps_the_row_and_says_when_it_turned() {
+        let edited = Edited::new(Arc::new(Mutex::new(None)));
+        let file = Key::file("/x/IMG_0001.CR3");
+        edited
+            .wants()
+            .insert(file.clone(), Held::from_row(None, Some(11)));
+        assert!(edited.settle_key(&file, "ab", 5, None));
+        assert!(!edited.settle_key(&file, "ab", 5, None), "already at it");
+        let wants = edited.wants();
+        let held = wants.get(&file).expect("held");
+        assert_eq!(held.want, Want::Key(5));
+        assert_eq!(held.row, Some(11), "the row's guess rides along");
+        assert_eq!(held.hint, Some(5));
+    }
+
+    /// Two threads settling two versions of one file never overwrite
+    /// each other's `Held`: each frame ends at the key its own thread
+    /// settled, with the row its entry had. The whole check-and-set is
+    /// under one lock, so the stale-key decision sees the other frame's
+    /// `Held` as the insert does.
+    #[test]
+    fn settle_key_from_two_threads_of_one_file_keeps_each_held() {
+        let edited = Arc::new(Edited::new(Arc::new(Mutex::new(None))));
+        let path = "/x/IMG_0001.CR3";
+        let own = Key::file(path);
+        let warm = Key::of(path, Some("abcd"));
+        edited
+            .wants()
+            .insert(own.clone(), Held::from_row(None, Some(11)));
+        edited
+            .wants()
+            .insert(warm.clone(), Held::from_row(None, Some(22)));
+        let mut hands = Vec::new();
+        for (frame, key) in [(own.clone(), 5u64), (warm.clone(), 6u64)] {
+            let edited = edited.clone();
+            hands.push(std::thread::spawn(move || {
+                for _ in 0..200 {
+                    edited.settle_key(&frame, "ab", key, None);
+                }
+            }));
+        }
+        for hand in hands {
+            hand.join().expect("a settle thread");
+        }
+        let wants = edited.wants();
+        assert_eq!(
+            wants.get(&own).map(|h| (h.want, h.row, h.hint)),
+            Some((Want::Key(5), Some(11), Some(5)))
+        );
+        assert_eq!(
+            wants.get(&warm).map(|h| (h.want, h.row, h.hint)),
+            Some((Want::Key(6), Some(22), Some(6)))
         );
     }
 
