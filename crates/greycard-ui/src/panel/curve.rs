@@ -1607,14 +1607,25 @@ mod tests {
     }
 
     /// The level a channel's counts sit at on the whole: their mean.
+    /// An empty histogram has no level, not a NaN.
     fn mean_level(bins: &[f32], c: usize) -> f32 {
         let row = &bins[c * 256..c * 256 + 256];
         let total: f32 = row.iter().sum();
+        if total <= 0.0 {
+            return 0.0;
+        }
         row.iter()
             .enumerate()
             .map(|(i, n)| i as f32 * n)
             .sum::<f32>()
             / total
+    }
+
+    /// An empty histogram's mean is no level, and not NaN either.
+    #[test]
+    fn mean_level_of_an_empty_histogram_is_no_level() {
+        assert_eq!(mean_level(&[0.0; 768], 0), 0.0);
+        assert!(!mean_level(&[0.0; 768], 1).is_nan());
     }
 
     /// Each curve is drawn over what it takes in: the parametric over
