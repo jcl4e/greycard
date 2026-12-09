@@ -695,6 +695,11 @@ fn step_edit(st: &mut State, app: &App, worker: &Worker, back: bool) {
     if !moved {
         return;
     }
+    // An undo or a redo is the status plate's next words: a message
+    // about the state taken back ("applied") no longer describes what
+    // is shown, so it goes. A develop the move asks for says its own
+    // words over this ("developing...").
+    app.set_status("".into());
     take_current(st, app, worker);
 }
 

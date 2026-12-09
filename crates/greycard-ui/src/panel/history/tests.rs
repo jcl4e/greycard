@@ -2599,3 +2599,31 @@ fn a_flip_back_keeps_a_step_an_export_waiting_on_its_folder_holds() {
     assert!(lens_on(&state));
     crate::testing::remove_dir_retry(&dir);
 }
+
+/// Issue 509: an undo or a redo is the status plate's next words. A
+/// message about the state taken back — "Muted Slide applied" — no
+/// longer describes what is shown, so the undo clears it (a develop
+/// the move asks for says "developing..." over it, as it should).
+#[test]
+fn an_undo_clears_a_status_that_no_longer_describes_the_state() {
+    let app = crate::testing::window(1);
+    let (state, _worker) = crate::testing::state_for(&app, crate::testing::folder(1));
+    app.invoke_select(0);
+    app.set_exposure(0.5);
+    save(&app, &state);
+    app.set_status("Muted Slide applied".into());
+    app.invoke_undo();
+    assert_eq!(app.get_exposure(), 0.0, "the edit is taken back");
+    assert!(
+        !app.get_status().contains("applied"),
+        "the plate no longer says applied: {}",
+        app.get_status()
+    );
+    app.invoke_redo();
+    assert_eq!(app.get_exposure(), 0.5, "the edit is back");
+    assert!(
+        !app.get_status().contains("applied"),
+        "the redo says so too: {}",
+        app.get_status()
+    );
+}
