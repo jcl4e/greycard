@@ -3341,14 +3341,31 @@ fn write_ahead(path: &Path) -> bool {
 /// with no lock taken and no file made beside it.
 fn immutable_uri(path: &Path) -> String {
     let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = full.to_string_lossy().replace('\\', "/");
-    // `file:///C:/...` on Windows, `file:///home/...` elsewhere.
-    let mut uri = String::from(if text.starts_with('/') {
-        "file://"
+    immutable_uri_text(&full.to_string_lossy().replace('\\', "/"))
+}
+
+/// A slashed, absolute path as SQLite's `file:` URI with `immutable=1`:
+/// `file:///C:/...` on Windows, `file:///home/...` elsewhere, and
+/// `file://server/share/...` for a UNC path, whose host is the URI's
+/// authority, not an empty one followed by a slash. A verbatim `\\?\`
+/// prefix is dropped: it names the same path without the Win32
+/// normalization that would mangle it.
+fn immutable_uri_text(text: &str) -> String {
+    let (prefix, rest) = if let Some(unc) = text.strip_prefix("//?/UNC/") {
+        ("file://", unc)
+    } else if let Some(local) = text.strip_prefix("//?/") {
+        ("file:///", local)
+    } else if let Some(unc) = text.strip_prefix("//") {
+        ("file://", unc)
+    } else if text.starts_with('/') {
+        // `/home/...`: the slash stays after `file://`.
+        ("file://", text)
     } else {
-        "file:///"
-    });
-    for c in text.chars() {
+        // `C:/...`: the empty authority's slash is added.
+        ("file:///", text)
+    };
+    let mut uri = String::from(prefix);
+    for c in rest.chars() {
         match c {
             '%' => uri.push_str("%25"),
             '?' => uri.push_str("%3f"),
@@ -7088,5 +7105,52 @@ pub(crate) mod tests {
             "2026\\harbor/IMG.CR3"
         );
         assert_eq!(join_relative("2026/harbor".into(), String::new()), "");
+    }
+
+    /// A UNC path's URI names the host as the authority:
+    /// `file://server/share/...`, not `file:////server/share/...`.
+    #[test]
+    fn immutable_uri_of_a_unc_path_names_the_host() {
+        assert_eq!(
+            immutable_uri_text("//server/share/photos/lr.lrcat"),
+            "file://server/share/photos/lr.lrcat?immutable=1"
+        );
+    }
+
+    /// A verbatim path drops its `\\?\` prefix; a verbatim UNC keeps the
+    /// host as the authority.
+    #[test]
+    fn immutable_uri_of_a_verbatim_path_drops_the_prefix() {
+        assert_eq!(
+            immutable_uri_text("//?/C:/photos/lr.lrcat"),
+            "file:///C:/photos/lr.lrcat?immutable=1"
+        );
+        assert_eq!(
+            immutable_uri_text("//?/UNC/server/share/lr.lrcat"),
+            "file://server/share/lr.lrcat?immutable=1"
+        );
+    }
+
+    /// The plain forms are unchanged: `file:///home/...` on POSIX,
+    /// `file:///C:/...` on Windows.
+    #[test]
+    fn immutable_uri_of_plain_paths_is_unchanged() {
+        assert_eq!(
+            immutable_uri_text("/home/u/photos/lr.lrcat"),
+            "file:///home/u/photos/lr.lrcat?immutable=1"
+        );
+        assert_eq!(
+            immutable_uri_text("C:/photos/lr.lrcat"),
+            "file:///C:/photos/lr.lrcat?immutable=1"
+        );
+    }
+
+    /// The URI's own delimiters in a name are escaped.
+    #[test]
+    fn immutable_uri_escapes_its_delimiters() {
+        assert_eq!(
+            immutable_uri_text("/home/u/a%b?c#d.lrcat"),
+            "file:///home/u/a%25b%3fc%23d.lrcat?immutable=1"
+        );
     }
 }
