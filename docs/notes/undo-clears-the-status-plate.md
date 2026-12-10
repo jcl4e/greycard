@@ -10,14 +10,21 @@ true (issue 509).
 ## What changed
 
 `step_edit` in the history panel clears the status plate when an
-undo or a redo actually moves the edit. A develop the move asks for
+undo or a redo actually moves the edit — but only a finished action's
+words: a warning that is still true (a fill that failed, a save
+error) stays up. The state keeps the last action's words
+(`develop.status_action`, set where the action says them,
+`panel::history::say_action`), and the undo takes the plate's words
+off only when they are exactly those. A develop the move asks for
 says its own words over the clear ("developing..."), so nothing is
 left unsaid either way. Marks stepped out of culling were already
-said (`show_marks_step`), and are untouched.
+said (`show_marks_step`), and go through `say_action` now.
 
 The other half of the report — finished actions' messages fading out
 of the plate after a few seconds — is a design change, not a fix, and
 stays with the issue for the maintainer to weigh.
 
-The test applies an edit, says "applied" on the plate, and checks the
-undo and the redo leave no "applied" behind.
+The tests apply an edit, say "applied" on the plate as an action's
+words, and check the undo and the redo leave no "applied" behind;
+and set a warning and check it shows through an exposure undo and
+redo.

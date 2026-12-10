@@ -2600,10 +2600,12 @@ fn a_flip_back_keeps_a_step_an_export_waiting_on_its_folder_holds() {
     crate::testing::remove_dir_retry(&dir);
 }
 
-/// Issue 509: an undo or a redo is the status plate's next words. A
-/// message about the state taken back — "Muted Slide applied" — no
-/// longer describes what is shown, so the undo clears it (a develop
-/// the move asks for says "developing..." over it, as it should).
+/// Issue 509: an undo or a redo is the status plate's next words —
+/// but only a finished action's. A message about the state taken back
+/// ("Muted Slide applied") no longer describes what is shown, so the
+/// undo clears it (a develop the move asks for says "developing..."
+/// over it, as it should). A warning that is still true is not a
+/// finished action's word and stays up.
 #[test]
 fn an_undo_clears_a_status_that_no_longer_describes_the_state() {
     let app = crate::testing::window(1);
@@ -2611,7 +2613,7 @@ fn an_undo_clears_a_status_that_no_longer_describes_the_state() {
     app.invoke_select(0);
     app.set_exposure(0.5);
     save(&app, &state);
-    app.set_status("Muted Slide applied".into());
+    super::say_action(&mut state.borrow_mut(), &app, "Muted Slide applied".into());
     app.invoke_undo();
     assert_eq!(app.get_exposure(), 0.0, "the edit is taken back");
     assert!(
@@ -2624,6 +2626,33 @@ fn an_undo_clears_a_status_that_no_longer_describes_the_state() {
     assert!(
         !app.get_status().contains("applied"),
         "the redo says so too: {}",
+        app.get_status()
+    );
+}
+
+/// A warning on the plate is still true after an undo (a fill that
+/// failed, a save error): the undo takes off only a finished action's
+/// words, so the warning stays up through an exposure undo.
+#[test]
+fn an_undo_leaves_a_warning_that_is_still_true() {
+    let app = crate::testing::window(1);
+    let (state, _worker) = crate::testing::state_for(&app, crate::testing::folder(1));
+    app.invoke_select(0);
+    app.set_exposure(0.5);
+    save(&app, &state);
+    app.set_status("the fill failed; the log has why".into());
+    app.invoke_undo();
+    assert_eq!(app.get_exposure(), 0.0, "the edit is taken back");
+    assert!(
+        app.get_status().contains("failed"),
+        "the warning stays on the plate: {}",
+        app.get_status()
+    );
+    app.invoke_redo();
+    assert_eq!(app.get_exposure(), 0.5, "the edit is back");
+    assert!(
+        app.get_status().contains("failed"),
+        "the redo leaves it up too: {}",
         app.get_status()
     );
 }

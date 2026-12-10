@@ -491,6 +491,12 @@ pub(crate) struct Develop {
     /// let go with it (`panel::mask::held_let_go`).
     pub(crate) held_masks: panel::mask::HeldMasks,
     pub(crate) status_kept: Option<slint::SharedString>,
+    /// The last words a finished action put on the status line
+    /// ("… applied", "{name} restored"), set where the action says
+    /// them (`panel::history::say_action`). An undo or a redo may
+    /// take these off the plate; a warning or a failure is not one of
+    /// them and stays up.
+    pub(crate) status_action: Option<slint::SharedString>,
     /// The view (the frame's size, the center, and the frame laid out)
     /// before a peek, put back after it: a hover over a row is not to
     /// lose a zoomed place.

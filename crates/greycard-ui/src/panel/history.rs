@@ -695,12 +695,30 @@ fn step_edit(st: &mut State, app: &App, worker: &Worker, back: bool) {
     if !moved {
         return;
     }
-    // An undo or a redo is the status plate's next words: a message
-    // about the state taken back ("applied") no longer describes what
-    // is shown, so it goes. A develop the move asks for says its own
-    // words over this ("developing...").
-    app.set_status("".into());
+    // An undo or a redo is the status plate's next words — but only a
+    // finished action's: a message about the state taken back
+    // ("applied") no longer describes what is shown, so it goes,
+    // while a warning that is still true (a fill that failed, a save
+    // error) stays up. A develop the move asks for says its own words
+    // over this ("developing...").
+    if st
+        .develop
+        .status_action
+        .take()
+        .is_some_and(|words| words == app.get_status())
+    {
+        app.set_status("".into());
+    }
     take_current(st, app, worker);
+}
+
+/// A finished action's words on the status line ("… applied",
+/// "{name} restored"): the plate's next words, and the ones an undo
+/// or a redo may take off (`step_edit`). A warning or a failure
+/// says itself with `set_status` and is not recorded here.
+pub(crate) fn say_action(st: &mut State, app: &App, words: String) {
+    st.develop.status_action = Some(words.as_str().into());
+    app.set_status(words.into());
 }
 
 /// An undo (`back`) or redo out of culling that waited its turn, the
@@ -747,7 +765,7 @@ fn show_marks_step(state: &Rc<Shared>, app: &App, next: Option<usize>, said: Opt
         if st.develop.generation != generation {
             st.develop.status_after_develop = Some((st.develop.generation, said.clone()));
         }
-        app.set_status(said.into());
+        say_action(&mut st, app, said);
     }
 }
 
@@ -1064,7 +1082,11 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             write_sidecar(&mut st, c);
             show_history(&st, &app);
             app.set_snapshot_editing(i as i32);
-            app.set_status(tr!("{name} taken; type a name for it", name = name).into());
+            say_action(
+                &mut st,
+                &app,
+                tr!("{name} taken; type a name for it", name = name),
+            );
         });
     }
     {
@@ -1096,7 +1118,7 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
                     .is_some_and(|mut l| l.restore_snapshot(i as usize))
                 {
                     leave_cull(&mut st, &app, &worker, None);
-                    app.set_status(tr!("{name} restored", name = name).into());
+                    say_action(&mut st, &app, tr!("{name} restored", name = name));
                 }
                 return;
             }
@@ -1110,14 +1132,18 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
                 // showing the command line's overrides is not: it
                 // takes the snapshot's state all the same.
                 if st.launch.overridden.is_some() {
-                    app.set_status(tr!("{name} restored", name = name).into());
+                    say_action(&mut st, &app, tr!("{name} restored", name = name));
                     take_current(&mut st, &app, &worker);
                 } else {
-                    app.set_status(tr!("{name} is the current state", name = name).into());
+                    say_action(
+                        &mut st,
+                        &app,
+                        tr!("{name} is the current state", name = name),
+                    );
                 }
                 return;
             }
-            app.set_status(tr!("{name} restored", name = name).into());
+            say_action(&mut st, &app, tr!("{name} restored", name = name));
             take_current(&mut st, &app, &worker);
         });
     }
@@ -1189,7 +1215,7 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             peek(&mut st, &app, None, "");
             write_sidecar(&mut st, c);
             show_history(&st, &app);
-            app.set_status(tr!("{name} removed", name = removed.name).into());
+            say_action(&mut st, &app, tr!("{name} removed", name = removed.name));
         });
     }
 }

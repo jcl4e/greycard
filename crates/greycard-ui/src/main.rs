@@ -1132,6 +1132,7 @@ impl State {
                 held: None,
                 held_masks: Default::default(),
                 status_kept: None,
+                status_action: None,
                 view_kept: None,
                 show_mask_kept: None,
                 look_seen: RefCell::new(None),
