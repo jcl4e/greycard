@@ -3345,24 +3345,28 @@ fn immutable_uri(path: &Path) -> String {
 }
 
 /// A slashed, absolute path as SQLite's `file:` URI with `immutable=1`:
-/// `file:///C:/...` on Windows, `file:///home/...` elsewhere, and
-/// `file://server/share/...` for a UNC path, whose host is the URI's
-/// authority, not an empty one followed by a slash. A verbatim `\\?\`
-/// prefix is dropped: it names the same path without the Win32
-/// normalization that would mangle it.
+/// `file:///C:/...` on Windows, `file:///home/...` elsewhere. A UNC
+/// path keeps the four-slash form `file:////server/share/...` — an
+/// empty authority plus a slashed path — because the bundled SQLite is
+/// built without `SQLITE_ALLOW_URI_AUTHORITY` and refuses any other
+/// host ("invalid uri authority"). A verbatim `\\?\` prefix is dropped:
+/// it names the same path without the Win32 normalization that would
+/// mangle it; `//?/UNC/server/share/...` folds to `//server/share/...`.
 fn immutable_uri_text(text: &str) -> String {
-    let (prefix, rest) = if let Some(unc) = text.strip_prefix("//?/UNC/") {
-        ("file://", unc)
-    } else if let Some(local) = text.strip_prefix("//?/") {
+    let text = match text.strip_prefix("//?/UNC/") {
+        Some(unc) => format!("//{unc}"),
+        None => text.to_string(),
+    };
+    let (prefix, rest) = if let Some(local) = text.strip_prefix("//?/") {
         ("file:///", local)
-    } else if let Some(unc) = text.strip_prefix("//") {
-        ("file://", unc)
     } else if text.starts_with('/') {
-        // `/home/...`: the slash stays after `file://`.
-        ("file://", text)
+        // `/home/...` and `//server/share/...`: the slashes stay after
+        // `file://`, giving the empty authority's `file:///` plus the
+        // path's own leading slash.
+        ("file://", text.as_str())
     } else {
         // `C:/...`: the empty authority's slash is added.
-        ("file:///", text)
+        ("file:///", text.as_str())
     };
     let mut uri = String::from(prefix);
     for c in rest.chars() {
@@ -7107,18 +7111,20 @@ pub(crate) mod tests {
         assert_eq!(join_relative("2026/harbor".into(), String::new()), "");
     }
 
-    /// A UNC path's URI names the host as the authority:
-    /// `file://server/share/...`, not `file:////server/share/...`.
+    /// A UNC path keeps the four-slash form: the bundled SQLite is
+    /// built without `SQLITE_ALLOW_URI_AUTHORITY`, so a host in the
+    /// authority is refused; the empty authority plus the slashed path
+    /// is the form it reads as a UNC path.
     #[test]
-    fn immutable_uri_of_a_unc_path_names_the_host() {
+    fn immutable_uri_of_a_unc_path_keeps_the_four_slashes() {
         assert_eq!(
             immutable_uri_text("//server/share/photos/lr.lrcat"),
-            "file://server/share/photos/lr.lrcat?immutable=1"
+            "file:////server/share/photos/lr.lrcat?immutable=1"
         );
     }
 
-    /// A verbatim path drops its `\\?\` prefix; a verbatim UNC keeps the
-    /// host as the authority.
+    /// A verbatim path drops its `\\?\` prefix; a verbatim UNC folds
+    /// to the plain UNC, keeping the four-slash form.
     #[test]
     fn immutable_uri_of_a_verbatim_path_drops_the_prefix() {
         assert_eq!(
@@ -7127,7 +7133,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             immutable_uri_text("//?/UNC/server/share/lr.lrcat"),
-            "file://server/share/lr.lrcat?immutable=1"
+            "file:////server/share/lr.lrcat?immutable=1"
         );
     }
 
@@ -7152,5 +7158,54 @@ pub(crate) mod tests {
             immutable_uri_text("/home/u/a%b?c#d.lrcat"),
             "file:///home/u/a%25b%3fc%23d.lrcat?immutable=1"
         );
+    }
+
+    /// The URI the catalog open builds really opens its database with
+    /// the bundled SQLite: a catalog made, closed, and read again
+    /// through `immutable_uri` with the same flags the open uses,
+    /// with no `-wal` or `-shm` made beside it.
+    #[test]
+    fn an_immutable_uri_opens_its_database() {
+        let dir = std::env::temp_dir().join(format!("greycard-uri-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lr.lrcat");
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "CREATE TABLE Adobe_variablesTable (name TEXT, value TEXT)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO Adobe_variablesTable VALUES ('Adobe_DBVersion', '6.0')",
+                [],
+            )
+            .unwrap();
+        }
+        let uri = immutable_uri(&path);
+        assert!(
+            uri.starts_with("file://"),
+            "a file: URI, not a plain path: {uri}"
+        );
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let db = rusqlite::Connection::open_with_flags(&uri, flags)
+            .unwrap_or_else(|e| panic!("the URI did not open its database ({uri}): {e}"));
+        let version: String = db
+            .query_row(
+                "SELECT value FROM Adobe_variablesTable WHERE name = 'Adobe_DBVersion'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "6.0");
+        drop(db);
+        assert!(!dir.join("lr.lrcat-wal").exists(), "no journal beside it");
+        assert!(
+            !dir.join("lr.lrcat-shm").exists(),
+            "no shared memory beside it"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

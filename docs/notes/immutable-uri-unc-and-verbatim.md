@@ -15,12 +15,20 @@ out the same mangled way.
 The string work moved to `immutable_uri_text`, which picks the prefix
 from the path's shape:
 
-- `//?/UNC/server/share/...` and `//server/share/...` get
-  `file://server/share/...`, the host as the URI's authority.
-- `//?/C:/...` drops the verbatim prefix and gets `file:///C:/...`;
-  the prefix names the same path without the Win32 normalization that
-  would mangle it.
+- `//server/share/...` keeps the four-slash form
+  `file:////server/share/...` that a path starting with `/` always got:
+  the bundled SQLite is built without `SQLITE_ALLOW_URI_AUTHORITY`, so
+  it refuses any authority but the empty one ("invalid uri authority"),
+  and the empty authority plus the slashed path is the form it reads
+  as a UNC path.
+- `//?/UNC/server/share/...` folds to `//server/share/...` and gets
+  the same four-slash form; `//?/C:/...` drops the verbatim prefix and
+  gets `file:///C:/...`. The prefix names the same path without the
+  Win32 normalization that would mangle it.
 - `/home/...` keeps `file:///home/...`, `C:/...` keeps `file:///C:/...`.
 
-The percent-escaping of `%`, `?`, and `#` is unchanged, and the tests
-cover each shape, including the escapes.
+The percent-escaping of `%`, `?`, and `#` is unchanged. The tests
+cover each shape, and one makes a real database, closes it, and opens
+it again through `immutable_uri` with the flags the catalog open
+uses, asserting the read works and no `-wal` or `-shm` is made beside
+it.
