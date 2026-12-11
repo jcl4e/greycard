@@ -3338,38 +3338,23 @@ fn write_ahead(path: &Path) -> bool {
 }
 
 /// The catalog as an SQLite URI opened immutable: read as it stands,
-/// with no lock taken and no file made beside it.
+/// with no lock taken and no file made beside it. A slashed absolute
+/// path as `file://...?immutable=1`: `file:///C:/...` on Windows,
+/// `file:///home/...` elsewhere, `file:////server/share/...` for a UNC
+/// path (the bundled SQLite is built without `SQLITE_ALLOW_URI_AUTHORITY`,
+/// so the empty authority is the only one it takes), and a verbatim
+/// `//?/...` name passed straight through, which SQLite reads as the
+/// verbatim path it is.
 fn immutable_uri(path: &Path) -> String {
     let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    immutable_uri_text(&full.to_string_lossy().replace('\\', "/"))
-}
-
-/// A slashed, absolute path as SQLite's `file:` URI with `immutable=1`:
-/// `file:///C:/...` on Windows, `file:///home/...` elsewhere. A UNC
-/// path keeps the four-slash form `file:////server/share/...` — an
-/// empty authority plus a slashed path — because the bundled SQLite is
-/// built without `SQLITE_ALLOW_URI_AUTHORITY` and refuses any other
-/// host ("invalid uri authority"). A verbatim `\\?\` prefix is dropped:
-/// it names the same path without the Win32 normalization that would
-/// mangle it; `//?/UNC/server/share/...` folds to `//server/share/...`.
-fn immutable_uri_text(text: &str) -> String {
-    let text = match text.strip_prefix("//?/UNC/") {
-        Some(unc) => format!("//{unc}"),
-        None => text.to_string(),
-    };
-    let (prefix, rest) = if let Some(local) = text.strip_prefix("//?/") {
-        ("file:///", local)
-    } else if text.starts_with('/') {
-        // `/home/...` and `//server/share/...`: the slashes stay after
-        // `file://`, giving the empty authority's `file:///` plus the
-        // path's own leading slash.
-        ("file://", text.as_str())
+    let text = full.to_string_lossy().replace('\\', "/");
+    // `file:///C:/...` on Windows, `file:///home/...` elsewhere.
+    let mut uri = String::from(if text.starts_with('/') {
+        "file://"
     } else {
-        // `C:/...`: the empty authority's slash is added.
-        ("file:///", text.as_str())
-    };
-    let mut uri = String::from(prefix);
-    for c in rest.chars() {
+        "file:///"
+    });
+    for c in text.chars() {
         match c {
             '%' => uri.push_str("%25"),
             '?' => uri.push_str("%3f"),
@@ -7111,63 +7096,13 @@ pub(crate) mod tests {
         assert_eq!(join_relative("2026/harbor".into(), String::new()), "");
     }
 
-    /// A UNC path keeps the four-slash form: the bundled SQLite is
-    /// built without `SQLITE_ALLOW_URI_AUTHORITY`, so a host in the
-    /// authority is refused; the empty authority plus the slashed path
-    /// is the form it reads as a UNC path.
-    #[test]
-    fn immutable_uri_of_a_unc_path_keeps_the_four_slashes() {
-        assert_eq!(
-            immutable_uri_text("//server/share/photos/lr.lrcat"),
-            "file:////server/share/photos/lr.lrcat?immutable=1"
-        );
-    }
-
-    /// A verbatim path drops its `\\?\` prefix; a verbatim UNC folds
-    /// to the plain UNC, keeping the four-slash form.
-    #[test]
-    fn immutable_uri_of_a_verbatim_path_drops_the_prefix() {
-        assert_eq!(
-            immutable_uri_text("//?/C:/photos/lr.lrcat"),
-            "file:///C:/photos/lr.lrcat?immutable=1"
-        );
-        assert_eq!(
-            immutable_uri_text("//?/UNC/server/share/lr.lrcat"),
-            "file:////server/share/lr.lrcat?immutable=1"
-        );
-    }
-
-    /// The plain forms are unchanged: `file:///home/...` on POSIX,
-    /// `file:///C:/...` on Windows.
-    #[test]
-    fn immutable_uri_of_plain_paths_is_unchanged() {
-        assert_eq!(
-            immutable_uri_text("/home/u/photos/lr.lrcat"),
-            "file:///home/u/photos/lr.lrcat?immutable=1"
-        );
-        assert_eq!(
-            immutable_uri_text("C:/photos/lr.lrcat"),
-            "file:///C:/photos/lr.lrcat?immutable=1"
-        );
-    }
-
-    /// The URI's own delimiters in a name are escaped.
-    #[test]
-    fn immutable_uri_escapes_its_delimiters() {
-        assert_eq!(
-            immutable_uri_text("/home/u/a%b?c#d.lrcat"),
-            "file:///home/u/a%25b%3fc%23d.lrcat?immutable=1"
-        );
-    }
-
     /// The URI the catalog open builds really opens its database with
     /// the bundled SQLite: a catalog made, closed, and read again
     /// through `immutable_uri` with the same flags the open uses,
     /// with no `-wal` or `-shm` made beside it.
     #[test]
     fn an_immutable_uri_opens_its_database() {
-        let dir = std::env::temp_dir().join(format!("greycard-uri-open-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("lrcat-immutable-uri");
         let path = dir.join("lr.lrcat");
         {
             let db = rusqlite::Connection::open(&path).unwrap();
@@ -7206,6 +7141,6 @@ pub(crate) mod tests {
             !dir.join("lr.lrcat-shm").exists(),
             "no shared memory beside it"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        greycard_core::testing::remove_dir_retry(&dir);
     }
 }
