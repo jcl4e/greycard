@@ -563,7 +563,6 @@ fn develop_learned(
     settings: &DevelopSettings,
     (path, model): &(PathBuf, Option<&'static greycard_ai::Model>),
     want_camera: bool,
-    also_display: bool,
 ) -> Result<(greycard_core::develop::Developed, Option<CameraImage>)> {
     // Before the model is loaded or the frame prepared: a tier has a
     // network for a 2x2 Bayer mosaic and one for X-Trans, and nothing
@@ -668,8 +667,7 @@ fn develop_learned(
             },
         )
     };
-    // The DNG's samples: the camera's own, plus the denoise and nothing
-    develop_learned_with_answer(frame, settings, want_camera, also_display, &mut answer)
+    develop_learned_with_answer(frame, settings, want_camera, &mut answer)
 }
 
 /// The prepares and answers the learned path runs, with `answer` the
@@ -678,15 +676,16 @@ fn develop_learned(
 /// samples prepared unclipped and without highlight reconstruction —
 /// the camera's data plus the denoise and nothing else. The display
 /// develop runs whenever a DNG is written, since the DNG's embedded
-/// preview comes from it and should read as `--preview`: beside other
-/// outputs it takes a run of its own, and with `--dng` alone the
-/// network has run once, on the DNG's unclipped samples, and the
-/// display develop is finished with that one answer.
+/// preview comes from it and must read as `--preview`. It takes the
+/// DNG's answer when its mosaic is the DNG's to the bit, and a run of
+/// its own when it is not: when highlights clip (the reconstruction
+/// rebuilt a photosite at its clip, or `Clip` cut a balanced sample
+/// over one) or the CA correction moved the mosaic. A frame with
+/// neither runs the network once.
 fn develop_learned_with_answer(
     frame: &RawFrame,
     settings: &DevelopSettings,
     want_camera: bool,
-    also_display: bool,
     answer: &mut dyn FnMut(&greycard_core::develop::Prepared) -> Result<Vec<f32>>,
 ) -> Result<(greycard_core::develop::Developed, Option<CameraImage>)> {
     // The DNG's samples: the camera's own, plus the denoise and nothing
@@ -703,18 +702,43 @@ fn develop_learned_with_answer(
         let camera = camera_image(frame, &dng_prepared, &dng_rgb)?;
         // The display develop, whose rendering the DNG's preview carries.
         let prepared = prepare(frame, settings, true)?;
-        let developed = if also_display {
-            let rgb = answer(&prepared)?;
-            finish(prepared, rgb, None, None, settings)?
+        let same = same_input(&prepared, &dng_prepared);
+        drop(dng_prepared);
+        let rgb = if same {
+            dng_rgb
         } else {
-            finish(prepared, dng_rgb, None, None, settings)?
+            drop(dng_rgb);
+            tracing::info!(
+                "the display develop's mosaic is not the DNG's ({} photosites rebuilt, CA {}): a run of its own",
+                prepared.highlights.map_or(0, |h| h.clipped),
+                if prepared.chromatic_aberration.is_some() {
+                    "corrected"
+                } else {
+                    "off"
+                }
+            );
+            answer(&prepared)?
         };
-        Ok((developed, Some(camera)))
+        Ok((finish(prepared, rgb, None, None, settings)?, Some(camera)))
     } else {
         let prepared = prepare(frame, settings, true)?;
         let rgb = answer(&prepared)?;
         Ok((finish(prepared, rgb, None, None, settings)?, None))
     }
+}
+
+/// Whether two prepares give the network the same input: the mosaic to
+/// the bit, its pattern, and the noise model it is told.
+fn same_input(a: &greycard_core::develop::Prepared, b: &greycard_core::develop::Prepared) -> bool {
+    a.width == b.width
+        && a.height == b.height
+        && a.pattern == b.pattern
+        && a.noise_model() == b.noise_model()
+        && a.samples.len() == b.samples.len()
+        && a.samples
+            .iter()
+            .zip(&b.samples)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 /// The linear DNG's camera-space picture of a denoiser's answer: the
@@ -1270,13 +1294,7 @@ fn run_develop(
         ..settings.clone()
     };
     let (mut developed, camera) = match ai_denoise {
-        Some(model) => develop_learned(
-            &frame,
-            settings,
-            model,
-            targets.dng.is_some(),
-            targets.preview.is_some() || targets.tiff.is_some() || targets.dehaze_map.is_some(),
-        ),
+        Some(model) => develop_learned(&frame, settings, model, targets.dng.is_some()),
         None => develop(&frame, settings)
             .map(|d| (d, None))
             .map_err(anyhow::Error::from),
@@ -2372,24 +2390,19 @@ mod tests {
         greycard_core::testing::remove_dir_retry(&root);
     }
 
-    /// A 4x4 RGGB frame: black 100, white 1100, every photosite mid-range,
-    /// the camera Rec.2020 itself so the matrix is the identity's near
-    /// neighbour, as-shot gains (2, 1, 4).
-    fn flat_frame() -> RawFrame {
+    /// A `size` x `size` RGGB frame: black 100, white 1100, each
+    /// photosite the raw level `level` gives its color, the camera
+    /// Rec.2020 itself so the matrix is the identity's near neighbor,
+    /// as-shot gains (2, 1, 4).
+    fn raw_frame(size: usize, level: impl Fn(usize, usize, usize) -> u16) -> RawFrame {
         use greycard_core::color::WORKING_SPACE;
-        use greycard_core::raw::{
-            Calibration, CfaColor, CfaPattern, LevelPattern, Levels, Samples,
-        };
+        use greycard_core::raw::{Calibration, CfaPattern, LevelPattern, Levels, Samples};
         let pattern = CfaPattern::rggb();
         let mut samples = Vec::new();
-        for y in 0..4 {
-            for x in 0..4 {
-                samples.push(match pattern.color_at(y, x) {
-                    CfaColor::Red => 600u16,
-                    CfaColor::Green => 700,
-                    CfaColor::Blue => 350,
-                    CfaColor::Other(_) => unreachable!(),
-                });
+        for y in 0..size {
+            for x in 0..size {
+                let c = pattern.color_at(y, x).rgb_index().unwrap();
+                samples.push(level(y, x, c));
             }
         }
         let matrix = {
@@ -2406,8 +2419,8 @@ mod tests {
             make: "Test".into(),
             model: "Cam".into(),
             other_names: Vec::new(),
-            width: 4,
-            height: 4,
+            width: size,
+            height: size,
             channels: 1,
             layout: SensorLayout::Cfa(pattern),
             samples: Samples::U16(samples),
@@ -2430,84 +2443,114 @@ mod tests {
         }
     }
 
-    /// With `--dng` alone the network runs once, on the DNG's unclipped
-    /// samples, and the display develop — whose rendering the DNG's
-    /// embedded preview carries — is finished with that one answer. Beside
-    /// another output the display develop takes a run of its own, and
-    /// without a DNG there is only ever the one.
-    #[test]
-    fn a_dng_alone_runs_the_network_once() {
-        let frame = flat_frame();
-        let settings = DevelopSettings::default();
-        let flat = |prepared: &greycard_core::develop::Prepared| {
-            Ok(vec![0.5; prepared.width * prepared.height * 3])
-        };
-        let mut runs = 0;
-        let mut answer = |prepared: &greycard_core::develop::Prepared| {
-            runs += 1;
-            flat(prepared)
-        };
-        let (developed, camera) =
-            develop_learned_with_answer(&frame, &settings, true, false, &mut answer).unwrap();
-        assert_eq!(runs, 1, "--dng alone: one run, on the unclipped samples");
-        assert!(camera.is_some());
-        assert_eq!(developed.image.data.len(), 4 * 4 * 3);
-        let mut runs = 0;
-        let mut answer = |prepared: &greycard_core::develop::Prepared| {
-            runs += 1;
-            flat(prepared)
-        };
-        let (_, camera) =
-            develop_learned_with_answer(&frame, &settings, true, true, &mut answer).unwrap();
-        assert_eq!(
-            runs, 2,
-            "a DNG beside another output: the display's run and the DNG's"
-        );
-        assert!(camera.is_some());
-        let mut runs = 0;
-        let mut answer = |prepared: &greycard_core::develop::Prepared| {
-            runs += 1;
-            flat(prepared)
-        };
-        let (_, camera) =
-            develop_learned_with_answer(&frame, &settings, false, true, &mut answer).unwrap();
-        assert_eq!(runs, 1, "no DNG: the display develop alone");
-        assert!(camera.is_none());
+    /// A 16x16 frame with every photosite mid-range, each channel under
+    /// one after its gain.
+    fn flat_frame() -> RawFrame {
+        raw_frame(16, |_, _, c| [550, 700, 300][c])
     }
 
-    /// A saturated sample comes out of the DNG at 1.0 in its own channel:
-    /// the file's warps in, the white balance's gains back out, then the
-    /// clamp — as [`demosaic`] ends — so a consumer's highlight handling
-    /// still finds it. A mid sample is divided by its gain and left
-    /// alone: a red photosite at half its range under a gain of two is
-    /// not cut to the green's.
+    /// The network's stand-in: a bilinear demosaic of what it is given,
+    /// so its answer follows its input as the network's does.
+    fn bilinear(prepared: &greycard_core::develop::Prepared) -> Result<Vec<f32>> {
+        Ok(greycard_core::develop::demosaic_bilinear(
+            &prepared.samples,
+            prepared.width,
+            prepared.height,
+            prepared.pattern.as_ref().unwrap(),
+        ))
+    }
+
+    /// The learned path with `--dng` and the bilinear stand-in: the
+    /// display develop, the DNG's picture, and how many runs it took.
+    fn develop_with_dng(
+        frame: &RawFrame,
+        settings: &DevelopSettings,
+    ) -> (greycard_core::develop::Developed, CameraImage, usize) {
+        let mut runs = 0;
+        let mut answer = |prepared: &greycard_core::develop::Prepared| {
+            runs += 1;
+            bilinear(prepared)
+        };
+        let (developed, camera) =
+            develop_learned_with_answer(frame, settings, true, &mut answer).unwrap();
+        (developed, camera.unwrap(), runs)
+    }
+
+    /// The display develop as `--preview` makes it without a DNG.
+    fn develop_alone(frame: &RawFrame, settings: &DevelopSettings) -> WorkingImage {
+        let mut answer = |prepared: &greycard_core::develop::Prepared| bilinear(prepared);
+        let (developed, camera) =
+            develop_learned_with_answer(frame, settings, false, &mut answer).unwrap();
+        assert!(camera.is_none());
+        developed.image
+    }
+
+    /// The DNG's embedded preview is rendered from the display develop,
+    /// which must be `--preview`'s to the bit. A frame whose display
+    /// mosaic is the DNG's runs the network once; one whose highlights
+    /// clip, rebuilt or cut, takes a second run, so the reconstruction's
+    /// mosaic is denoised and not the DNG's unreconstructed one.
     #[test]
-    fn a_saturated_sample_is_one_in_the_dng() {
+    fn the_dng_runs_the_network_again_only_when_highlights_clip() {
+        let no_ca = DevelopSettings {
+            chromatic_aberration: None,
+            ..DevelopSettings::default()
+        };
+        let clip = DevelopSettings {
+            highlights: HighlightMode::Clip,
+            ..no_ca.clone()
+        };
+        // Nothing near the white: one run, whatever the highlight mode.
+        let flat = flat_frame();
+        for settings in [&no_ca, &clip] {
+            let (developed, _, runs) = develop_with_dng(&flat, settings);
+            assert_eq!(runs, 1, "{:?}: nothing clips", settings.highlights);
+            assert_eq!(developed.image.data, develop_alone(&flat, settings).data);
+        }
+        // A blown patch, a sky's: rebuilt by the reconstruction to the
+        // white, cut at one under Clip. Either way the display mosaic is
+        // not the DNG's.
+        let blown = raw_frame(48, |y, x, c| {
+            if (16..32).contains(&y) && (16..32).contains(&x) {
+                1100
+            } else {
+                [550, 700, 300][c]
+            }
+        });
+        for settings in [&no_ca, &clip] {
+            let (developed, _, runs) = develop_with_dng(&blown, settings);
+            assert_eq!(runs, 2, "{:?}: the red clips", settings.highlights);
+            assert_eq!(
+                developed.image.data,
+                develop_alone(&blown, settings).data,
+                "{:?}: the preview is --preview's",
+                settings.highlights
+            );
+        }
+        // Without a DNG, the display develop's run alone.
+        let mut runs = 0;
+        let mut answer = |prepared: &greycard_core::develop::Prepared| {
+            runs += 1;
+            bilinear(prepared)
+        };
+        develop_learned_with_answer(&blown, &no_ca, false, &mut answer).unwrap();
+        assert_eq!(runs, 1);
+    }
+
+    /// A sample the network pushes over the clip comes out of the DNG at
+    /// 1.0 in its own channel: the file's warps in, the white balance's
+    /// gains back out, then the clamp, as [`demosaic`] ends.
+    #[test]
+    fn an_answer_over_the_clip_is_one_in_the_dng() {
         let frame = flat_frame();
         let settings = DevelopSettings::default();
-        let gains = prepare_unclipped(&frame, &settings, true).unwrap().gains;
-        // The answer's first pixel is blown in every channel, the rest
-        // at mid grey.
         let mut answer = |prepared: &greycard_core::develop::Prepared| {
-            let mut rgb = vec![0.5; prepared.width * prepared.height * 3];
+            let mut rgb = bilinear(prepared)?;
             rgb[..3].copy_from_slice(&[8.0, 8.0, 8.0]);
             Ok(rgb)
         };
         let (_, camera) =
-            develop_learned_with_answer(&frame, &settings, true, false, &mut answer).unwrap();
-        let camera = camera.unwrap();
-        assert_eq!(
-            &camera.data[..3],
-            &[1.0, 1.0, 1.0],
-            "blown: 8 / gain is still over the clip"
-        );
-        for (i, g) in gains.iter().enumerate() {
-            let want = 0.5 / g;
-            assert!(
-                (camera.data[3 + i] - want).abs() < 1e-6,
-                "channel {i}: {} for {want}",
-                camera.data[3 + i]
-            );
-        }
+            develop_learned_with_answer(&frame, &settings, true, &mut answer).unwrap();
+        assert_eq!(&camera.unwrap().data[..3], &[1.0, 1.0, 1.0]);
     }
 }
