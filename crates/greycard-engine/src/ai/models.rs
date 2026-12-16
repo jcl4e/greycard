@@ -225,6 +225,10 @@ pub fn model_with(
         Shape::Landscape { .. } if !shape.is_unknown() => Some(&SKY),
         Shape::Object { .. } => Some(&SAM),
         Shape::Part { .. } => Some(&SAM3),
+        // The frame's depth map: made by the worker's own path, not a
+        // learned raster's, but its model is waited on, offered, and
+        // its runtime offered first, as theirs are.
+        Shape::Depth { .. } => Some(&greycard_ai::DEPTH),
         _ => None,
     }
 }
@@ -394,12 +398,14 @@ fn sky_model(have: impl Fn(&Model) -> bool, unavailable: &[&str]) -> &'static Mo
 /// the store lacks. A Mac that had a denoiser tier before its fp16 file
 /// was published gets it with no sheet, the tier's license having been
 /// shown when the tier came, from the same place under the same
-/// license; [`Ai::denoiser`] loads the tier again once it is here.
+/// license; [`Ai::denoiser`] loads the tier again once it is here. The
+/// depth model's comes the same way, its session loaded again once the
+/// file is here (`Ai::depth_fp16_arrived`).
 /// Asked at every develop while the tier waits for it, so it starts at
 /// most one fetch a tier at a time, leaves a file another thread is
 /// fetching to that one, and gives up on a tier for the process only
 /// once a fetch of its own has failed.
-fn fetch_core_ml_quietly(store: &Store, model: &'static Model) {
+pub(super) fn fetch_core_ml_quietly(store: &Store, model: &'static Model) {
     // The tiers being fetched here, and those whose fetch failed.
     static STATE: std::sync::Mutex<(Vec<&'static str>, Vec<&'static str>)> =
         std::sync::Mutex::new((Vec::new(), Vec::new()));
@@ -580,11 +586,12 @@ impl Ai {
             let denoiser = Denoiser::from_store(&store, model, &self.providers)
                 .map_err(|e| NoDenoiser::Failed(e.to_string()))?;
             core_ml_loaded(model.id);
-            self.denoiser_tiling = Some((model.id, denoiser.tiling()));
+            self.denoiser_tiling = Some((model.id, denoiser.tiling(), denoiser.runs()));
             self.denoiser = Some((model.id, denoiser));
             let wants = self.providers.contains(&Provider::CoreMl)
                 && greycard_ai::registry::core_ml_file(model).is_some()
-                && !greycard_ai::denoise::fp32_refused();
+                && !greycard_ai::denoise::fp32_refused()
+                && !greycard_ai::denoise::fp16_off();
             if wants && !had {
                 self.awaiting_fp16 = Some(model.id);
             }
@@ -599,16 +606,19 @@ impl Ai {
             .1)
     }
 
-    /// The tiling the learned denoiser `model` ran at, kept after its
-    /// session is dropped: the disk cache's key, read without loading
-    /// it again.
-    pub fn denoiser_tiling(&self, model: &'static Model) -> Option<greycard_ai::denoise::Tiling> {
+    /// The tiling the learned denoiser `model` ran at, and what on,
+    /// kept after its session is dropped: the disk cache's key, read
+    /// without loading it again.
+    pub fn denoiser_tiling(
+        &self,
+        model: &'static Model,
+    ) -> Option<(greycard_ai::denoise::Tiling, greycard_ai::denoise::Runs)> {
         match &self.denoiser {
-            Some((id, d)) if *id == model.id => Some(d.tiling()),
+            Some((id, d)) if *id == model.id => Some((d.tiling(), d.runs())),
             _ => self
                 .denoiser_tiling
-                .filter(|(id, _)| *id == model.id)
-                .map(|(_, t)| t),
+                .filter(|(id, ..)| *id == model.id)
+                .map(|(_, t, r)| (t, r)),
         }
     }
 }

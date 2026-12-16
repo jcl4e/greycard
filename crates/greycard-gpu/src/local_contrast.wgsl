@@ -44,10 +44,12 @@ struct Params {
     structure_k: f32,
     structure_step: u32,
     knee: f32,
-    // Three words, not a vec3, which would align to sixteen and make
-    // the struct 128 bytes against the host's 112.
-    pad0: u32,
-    pad1: u32,
+    // Texture's soft knee, in stops.
+    texture_knee: f32,
+    // A band of the dispatch's rows (pace.rs): its first row of
+    // workgroups. Two words, not a vec2, so the struct stays at the
+    // host's 112.
+    band: u32,
     pad2: u32,
 }
 
@@ -82,11 +84,14 @@ fn midtone_weight(stops: f32) -> f32 {
 // The bindings, numbered once for the module; each kernel's layout
 // is the subset it uses.
 //
-// A pass's one sampled source and its storage destinations.
+// Sampled source and storage destinations. `dst`, `dst2`, and `dst3` are bound
+// `read_write` even though passes only write them: wgpu's DX12 backend only
+// emits a UAV barrier after `STORAGE_READ_WRITE` (gfx-rs/wgpu#10632), so
+// `write` allows a following `read_write` pass to race with the writes.
 @group(0) @binding(1) var src: texture_2d<f32>;
-@group(0) @binding(2) var dst: texture_storage_2d<r32float, write>;
-@group(0) @binding(3) var dst2: texture_storage_2d<r32float, write>;
-@group(0) @binding(4) var dst3: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var dst: texture_storage_2d<r32float, read_write>;
+@group(0) @binding(3) var dst2: texture_storage_2d<r32float, read_write>;
+@group(0) @binding(4) var dst3: texture_storage_2d<r32float, read_write>;
 // The coefficient passes' two planes in place, and the grid's
 // weights beside them.
 @group(0) @binding(5) var mean: texture_storage_2d<r32float, read_write>;
@@ -125,7 +130,8 @@ fn pixel(at: vec2<i32>) -> vec3<f32> {
 // ---- The log luminance: the picture (`pic`) into a plane (`dst`).
 
 @compute @workgroup_size(16, 16, 1)
-fn log_lum(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn log_lum(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.size.x || gid.y >= p.size.y {
         return;
     }
@@ -160,7 +166,8 @@ fn source(x: i32, y: i32) -> f32 {
 }
 
 @compute @workgroup_size(256, 1, 1)
-fn box_rows(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn box_rows(@builtin(workgroup_id) raw: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let wid = vec3<u32>(raw.x, raw.y + p.band, raw.z);
     let w = i32(p.size.x);
     let y = i32(wid.y);
     let x0 = i32(wid.x * ROW_TILE);
@@ -189,7 +196,8 @@ fn box_rows(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id)
 }
 
 @compute @workgroup_size(8, 32, 1)
-fn box_cols(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn box_cols(@builtin(workgroup_id) raw: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let wid = vec3<u32>(raw.x, raw.y + p.band, raw.z);
     let w = i32(p.size.x);
     let h = i32(p.size.y);
     let x0 = i32(wid.x * COL_W);
@@ -229,7 +237,8 @@ fn box_cols(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id)
 // `sq` becomes the slope and `mean` the intercept.
 
 @compute @workgroup_size(16, 16, 1)
-fn coefficients(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn coefficients(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.size.x || gid.y >= p.size.y {
         return;
     }
@@ -245,7 +254,8 @@ fn coefficients(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---- Texture's gain, from its averaged coefficients, into `dst`.
 
 @compute @workgroup_size(16, 16, 1)
-fn texture_gain(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn texture_gain(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.size.x || gid.y >= p.size.y {
         return;
     }
@@ -253,7 +263,9 @@ fn texture_gain(@builtin(global_invocation_id) gid: vec3<u32>) {
     let u = textureLoad(log_lum_in, at, 0).r;
     let base = textureLoad(intercept, at, 0).r + textureLoad(slope, at, 0).r * u;
     let px = pixel(at);
-    let g = exp2(clip_weight(px) * p.k * (u - base));
+    // The band through its soft knee, as the reference's `texture_band`.
+    let band = p.texture_knee * tanh(clamp((u - base) / p.texture_knee, -9.0, 9.0));
+    let g = exp2(clip_weight(px) * p.k * band);
     textureStore(dst, at, vec4<f32>(g, 0.0, 0.0, 0.0));
 }
 
@@ -265,7 +277,8 @@ fn texture_gain(@builtin(global_invocation_id) gid: vec3<u32>) {
 // size) into `dst`, `dst2` and `dst3` (the grid's).
 
 @compute @workgroup_size(16, 16, 1)
-fn block_sums(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn block_sums(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.grid.x || gid.y >= p.grid.y {
         return;
     }
@@ -299,7 +312,8 @@ fn block_sums(@builtin(global_invocation_id) gid: vec3<u32>) {
 // windows to come.
 
 @compute @workgroup_size(16, 16, 1)
-fn grid_coefficients(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn grid_coefficients(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.size.x || gid.y >= p.size.y {
         return;
     }
@@ -316,7 +330,8 @@ fn grid_coefficients(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // The averaged slope and intercept over the pixels their windows hold.
 @compute @workgroup_size(16, 16, 1)
-fn grid_divide(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn grid_divide(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.size.x || gid.y >= p.size.y {
         return;
     }
@@ -388,7 +403,8 @@ fn clarity_base(at: vec2<i32>, u: f32) -> f32 {
 // log and Clarity's coefficients.
 
 @compute @workgroup_size(16, 16, 1)
-fn structure_top(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn structure_top(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.size.x || gid.y >= p.size.y {
         return;
     }
@@ -443,7 +459,8 @@ fn applied(at: vec2<i32>) -> vec3<f32> {
 
 // Into the viewport's texture, the alpha zero: no mask to paint.
 @compute @workgroup_size(16, 16, 1)
-fn apply_half(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn apply_half(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.size.x || gid.y >= p.size.y {
         return;
     }
@@ -454,7 +471,8 @@ fn apply_half(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Into full floats for the sharpen or a read back, the three planes
 // the upload has.
 @compute @workgroup_size(16, 16, 1)
-fn apply_full(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn apply_full(@builtin(global_invocation_id) raw: vec3<u32>) {
+    let gid = vec3<u32>(raw.x, raw.y + 16u * p.band, raw.z);
     if gid.x >= p.size.x || gid.y >= p.size.y {
         return;
     }

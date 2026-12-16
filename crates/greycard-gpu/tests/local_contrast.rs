@@ -18,11 +18,16 @@ use greycard_core::develop::local_contrast::{
 };
 use greycard_core::develop::sharpen::{SharpenOptions, Threshold, sharpen_with_mask};
 use greycard_core::image::WorkingImage;
-use greycard_gpu::{Context, wgpu};
+use greycard_gpu::{Context, KernelBuild, wgpu};
 
 fn context() -> Option<Context> {
     match Context::own() {
-        Ok(c) => Some(c),
+        Ok(c) => {
+            // Compile radius-specialized kernels synchronously so integration
+            // tests always exercise them directly.
+            c.set_local_contrast_kernels(KernelBuild::AtOnce);
+            Some(c)
+        }
         Err(e) => {
             require_gpu(&format!(
                 "the GPU local contrast has nothing to run on ({e})"
@@ -247,7 +252,10 @@ fn f64_local_contrast(
             texture_radius,
             f64::from(reference::TEXTURE_EPSILON),
         );
-        f64_apply(&mut px, &log, &base, clip_level, |u, b| k * (u - b));
+        let knee = f64::from(reference::TEXTURE_KNEE);
+        f64_apply(&mut px, &log, &base, clip_level, |u, b| {
+            k * knee * ((u - b) / knee).clamp(-9.0, 9.0).tanh()
+        });
     }
     if options.clarity != 0.0 || options.structure != 0.0 {
         f64_box_mean(&mut log, w, h, texture_radius);
@@ -626,7 +634,9 @@ fn each_output_has_a_threshold_of_its_own() {
         let (after, _) = ctx
             .local_contrast(&uploaded, &options, NO_CLIP)
             .expect("the GPU local contrast runs");
-        let out = ctx.viewport_texture(after.width(), after.height());
+        let out = ctx
+            .viewport_texture(after.width(), after.height())
+            .expect("a viewport texture");
         let gpu = ctx
             .sharpen(&after, None, &sharpen, None, NO_CLIP, &out)
             .expect("the GPU sharpen runs on the op's output");
@@ -662,7 +672,7 @@ fn the_viewport_texture_holds_the_picture_with_alpha_zero() {
     let image = scene(300, 200);
     let options = both(0.5, 0.5);
     let uploaded = ctx.upload(&image).expect("uploads");
-    let out = ctx.viewport_texture(300, 200);
+    let out = ctx.viewport_texture(300, 200).expect("a viewport texture");
     let stats = ctx
         .local_contrast_to_viewport(&uploaded, &options, 4.0, &out)
         .expect("the GPU local contrast runs to the viewport");
@@ -727,13 +737,13 @@ fn a_device_error_is_an_error_not_a_panic() {
     println!("caught: {err}");
     assert!(matches!(err, greycard_gpu::Error::Gpu { .. }), "{err}");
     // A wrong size is declined before anything runs.
-    let small = ctx.viewport_texture(10, 10);
+    let small = ctx.viewport_texture(10, 10).expect("a viewport texture");
     let err = ctx
         .local_contrast_to_viewport(&uploaded, &clarity(0.5), 2.0, &small)
         .expect_err("a texture of another size is refused");
     assert!(matches!(err, greycard_gpu::Error::Unsupported(_)), "{err}");
     // And the same op on a proper texture still runs.
-    let right = ctx.viewport_texture(96, 64);
+    let right = ctx.viewport_texture(96, 64).expect("a viewport texture");
     ctx.local_contrast_to_viewport(&uploaded, &clarity(0.5), 2.0, &right)
         .expect("the context works after a caught error");
 }
@@ -1167,4 +1177,151 @@ fn the_gpu_local_contrast_is_the_reference_over_random_settings() {
         let image = drawn_scene(d.scene, d.scene_seed, d.width, d.height);
         compare(&ctx, what, &image, &d.options, d.clip_level);
     });
+}
+
+/// Deterministically exercises fused patch transitions (`r = 2` vs `r = 4`)
+/// and the fused/unfused cutoff (`r = 8` vs `r = 9`) across Texture, Clarity,
+/// and Structure.
+#[test]
+fn fused_boundary_radii_match_the_reference() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let options = LocalContrastOptions {
+        texture: 0.4,
+        clarity: 0.35,
+        structure: -0.3,
+    };
+    for (w, h, what) in FUSED_BOUNDARY {
+        let image = drawn_scene(Scene::Soft, 42, w, h);
+        compare(&ctx, what, &image, &options, 2.0);
+    }
+}
+
+/// Image sizes around the fused-kernel radius cutoff (`FUSED_TO_RADIUS = 8`).
+/// Clarity radius is `round(long * 0.025).max(8)` (8 up to long edge 339, 9 at
+/// 340+); Texture radius is `round(long * 0.0005).max(2)` (4 at 7000, 8 at 16000).
+const FUSED_BOUNDARY: [(usize, usize, &str); 5] = [
+    (120, 73, "clarity r=8 (min, fused), texture r=2"),
+    (320, 73, "clarity r=8 (fused)"),
+    (360, 73, "clarity r=9 (separable)"),
+    (7000, 19, "texture r=4"),
+    (16000, 13, "texture r=8"),
+];
+
+/// Verifies that radius-specialized kernels and the generic dynamic fallback
+/// produce bit-identical output across fused radii, separable radii, and the
+/// coarse grid path.
+#[test]
+fn specialized_kernels_match_generic_fallback_to_the_bit() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let options = LocalContrastOptions {
+        texture: 0.4,
+        clarity: 0.35,
+        structure: -0.3,
+    };
+    let sizes = FUSED_BOUNDARY
+        .into_iter()
+        .chain([(2800, 61, "clarity coarse grid")]);
+    for (w, h, what) in sizes {
+        let image = drawn_scene(Scene::Soft, 42, w, h);
+        let run = |build: KernelBuild| {
+            ctx.set_local_contrast_kernels(build);
+            let mut out = image.clone();
+            let stats = ctx
+                .local_contrast_image(&mut out, &options, 2.0)
+                .expect("GPU local contrast runs");
+            (out, stats)
+        };
+        let (any, any_stats) = run(KernelBuild::Off);
+        let (own, own_stats) = run(KernelBuild::AtOnce);
+        assert_eq!(any_stats, own_stats, "{what}");
+        let differ = any
+            .data
+            .iter()
+            .zip(&own.data)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(differ, 0, "{what}: {differ} samples differ");
+    }
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// The local contrast's dispatches cut into bands of one row of
+/// workgroups (a row of pixels for the row passes, a tile's rows for
+/// the others), each its own submission, give the picture of the
+/// dispatches left whole to the bit: through the exact filters,
+/// Clarity's grid, and Structure's own grid.
+#[test]
+fn banded_dispatches_are_the_whole_to_the_bit() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    // Structure's step-16 grid at 3101x800 is 50 rows, four rows of
+    // workgroups, so its passes split too.
+    for (w, h) in [(523usize, 389usize), (2601, 301), (3101, 800)] {
+        let image = scene(w, h);
+        let options = all(0.5, -0.7, 0.9);
+        let run = |rows: u32| {
+            ctx.local_contrast_rows_a_submission(Some(rows));
+            let _ = ctx.take_local_contrast_run();
+            let mut out = image.clone();
+            ctx.local_contrast_image(&mut out, &options, 4.0)
+                .expect("runs");
+            ctx.local_contrast_rows_a_submission(None);
+            (out, ctx.take_local_contrast_run().submits)
+        };
+        let (whole, whole_submits) = run(u32::MAX);
+        let (banded, submits) = run(1);
+        assert!(
+            submits > whole_submits,
+            "{w}x{h}: {submits} against {whole_submits}"
+        );
+        assert_eq!(bits(&banded.data), bits(&whole.data), "{w}x{h}");
+    }
+    assert!(radii(2601, 301).1 >= COARSE_FROM_RADIUS);
+    assert!(structure_radius(3101, 800) >= STRUCTURE_COARSE_FROM_RADIUS);
+}
+
+/// What pacing costs a fast card: a 6000 by 4000 frame, four times in
+/// one context with pacing as shipped (its rates start cold) and four
+/// in a fresh one with every dispatch whole, each run's wall time (with
+/// the read back), submissions, and waits printed. Run on the
+/// card: `cargo test --release -p greycard-gpu --test local_contrast pacing_cost
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn pacing_cost() {
+    let image = scene(6000, 4000);
+    let options = all(0.5, 0.5, 0.5);
+    for (mode, forced) in [("paced", None), ("whole", Some(u32::MAX))] {
+        let Some(ctx) = context() else {
+            return;
+        };
+        ctx.local_contrast_rows_a_submission(forced);
+        let uploaded = ctx.upload(&image).expect("uploads");
+        ctx.device()
+            .poll(greycard_gpu::wgpu::PollType::wait_indefinitely())
+            .expect("the upload lands");
+        let _ = ctx.take_local_contrast_run();
+        for round in 0..4 {
+            let t = std::time::Instant::now();
+            let (out, _) = ctx.local_contrast(&uploaded, &options, 4.0).expect("runs");
+            let _ = ctx.download(&out).expect("reads back");
+            let run = ctx.take_local_contrast_run();
+            println!(
+                "{} {mode} run {round}: {:.0} ms, {} submissions, {} waits, the longest {:.0} ms",
+                ctx.name(),
+                t.elapsed().as_secs_f64() * 1e3,
+                run.submits,
+                run.waits,
+                run.longest.as_secs_f64() * 1e3
+            );
+        }
+    }
 }

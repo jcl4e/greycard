@@ -78,7 +78,7 @@ impl Drop for MergeRunning {
 }
 
 /// The give-back's hold, kept across the drop: none while a merge runs.
-fn give_back_lock() -> Option<Box<dyn std::any::Any>> {
+pub(super) fn give_back_lock() -> Option<Box<dyn std::any::Any>> {
     #[cfg(not(test))]
     {
         give_back_hold(&GIVE_BACK).map(|w| Box::new(w) as Box<dyn std::any::Any>)
@@ -383,7 +383,19 @@ pub fn set_free_by_test(figures: Option<Vec<Option<u64>>>) {
 /// ([`greycard_ai::runtime::webgpu_free_memory`]), or as a test has it.
 pub fn card_free_now() -> Option<(u64, String)> {
     #[cfg(any(test, feature = "testing"))]
-    if let Some(next) = FREE_BY_TEST.with(|f| {
+    if let Some(next) = free_by_test() {
+        return next;
+    }
+    let (free, _) = greycard_ai::runtime::webgpu_free_memory()?;
+    let card = greycard_ai::runtime::webgpu_name().unwrap_or_else(|| "the card".into());
+    Some((free, card))
+}
+
+/// The next of the free figures a test on this thread has set, if it
+/// has set any.
+#[cfg(any(test, feature = "testing"))]
+fn free_by_test() -> Option<Option<(u64, String)>> {
+    FREE_BY_TEST.with(|f| {
         let mut f = f.borrow_mut();
         let figures = f.as_mut()?;
         let next = if figures.len() > 1 {
@@ -391,13 +403,39 @@ pub fn card_free_now() -> Option<(u64, String)> {
         } else {
             figures.first().copied().flatten()
         };
-        Some(next)
-    }) {
-        return next.map(|b| (b, "the card".into()));
+        Some(next.map(|b| (b, "the card".into())))
+    })
+}
+
+/// [`card_free_now`] once the WebGPU adapter has been asked for by
+/// something else, and none before: a develop on the worker never sets
+/// off the adapter's probe.
+fn card_free_if_probed() -> Option<(u64, String)> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(next) = free_by_test() {
+        return next;
     }
-    let (free, _) = greycard_ai::runtime::webgpu_free_memory()?;
+    let (free, _) = greycard_ai::runtime::webgpu_free_memory_if_probed()?;
     let card = greycard_ai::runtime::webgpu_name().unwrap_or_else(|| "the card".into());
     Some((free, card))
+}
+
+/// Why the card has not the room for a GPU op of the develop (`what`)
+/// to make a working set of `need` bytes, with [`CARD_MARGIN`] over
+/// it, or none when it has: asked again after `give_back` has let go
+/// of the working sets the ops keep, which a develop makes again (as a
+/// learned mask asks a second time, §610). Where the card's free
+/// memory is not known (unified memory, a CPU adapter, an adapter not
+/// yet probed) the op runs, and a card that fails it all the same
+/// fails that frame's op alone.
+pub fn op_room(need: u64, what: &str, give_back: impl FnOnce()) -> Option<String> {
+    let (free, _) = card_free_if_probed()?;
+    if free >= need + CARD_MARGIN {
+        return None;
+    }
+    give_back();
+    let (free, card) = card_free_if_probed()?;
+    short_of(&card, free, need + CARD_MARGIN, what, None)
 }
 
 /// The card given back once a fill's model has run in any of `ais`,
@@ -453,6 +491,7 @@ pub fn give_back_card(ais: &mut [&mut Ai], force: bool) -> bool {
     greycard_ai::runtime::trim_heap();
     for ai in ais.iter_mut() {
         ai.refused.clear();
+        ai.depth_card_freed();
     }
     if let Some((after, card)) = ais.first().and_then(|a| a.free_memory()) {
         tracing::info!(
@@ -498,9 +537,15 @@ impl Ai {
         #[cfg(any(test, feature = "testing"))]
         if self.fill_by_test.is_some() {
             return matches!(
-                engine_for(patch.remove, true, &self.providers, window),
+                engine_for(
+                    patch.remove,
+                    true,
+                    &self.providers,
+                    window,
+                    self.depth_in(patch, window)
+                ),
                 Ok(Engine::Remove)
-            );
+            ) && !(past_four(window) && !self.remove_holds(patch, window));
         }
         let _ = (patch, window);
         engine == Engine::Remove
@@ -1301,8 +1346,18 @@ impl Ai {
     /// The need and the card's whole memory where `patch`, a removal
     /// the remove would make in `window`, is one the card can never
     /// hold ([`FillHaves::why_not`]).
+    /// One past four times the remove's side is LaMa's on such a card
+    /// ([`past_four`]), never refused for it.
     pub(super) fn never_on_card(&self, patch: &Patch, window: Window) -> Option<(u64, u64)> {
-        if !patch.remove || greycard_ai::remove::factor_for(window.width, window.height).is_none() {
+        if past_four(window) {
+            return None;
+        }
+        self.never_holds_removal(patch, window)
+    }
+
+    /// [`Ai::never_on_card`] whatever the window's size.
+    pub(super) fn never_holds_removal(&self, patch: &Patch, window: Window) -> Option<(u64, u64)> {
+        if !self.removal_by_size(patch, window) {
             return None;
         }
         let haves = FillHaves {
@@ -1330,14 +1385,30 @@ impl Ai {
     /// or where [`Ai::never_on_card`] says it first.
     ///
     /// [`run_size`]: greycard_ai::remove::run_size
+    ///
+    /// One past four times the remove's side is LaMa's on such a card
+    /// ([`past_four`]), never refused for it.
     pub(super) fn too_large_for_card(
+        &self,
+        patch: &Patch,
+        window: Window,
+    ) -> Option<(u64, u64, usize)> {
+        if past_four(window) {
+            return None;
+        }
+        self.too_large_removal(patch, window)
+    }
+
+    /// [`Ai::too_large_for_card`] whatever the window's size.
+    pub(super) fn too_large_removal(
         &self,
         patch: &Patch,
         window: Window,
     ) -> Option<(u64, u64, usize)> {
         use greycard_ai::remove::FACTOR;
         const SMALL: usize = 512;
-        if !patch.remove || self.never_on_card(patch, window).is_some() {
+        if !self.removal_by_size(patch, window) || self.never_holds_removal(patch, window).is_some()
+        {
             return None;
         }
         let size = greycard_ai::remove::run_size(window.width, window.height)?;
@@ -1467,7 +1538,7 @@ impl Ai {
     /// A test's UNet held for a queue ([`Ai::unet_by_test`]) let go, its
     /// bytes given back to the test's card. True when one went.
     #[cfg(any(test, feature = "testing"))]
-    fn let_go_unet_by_test(&mut self) -> bool {
+    pub(super) fn let_go_unet_by_test(&mut self) -> bool {
         let Some((_, bytes)) = self.unet_by_test.take() else {
             return false;
         };
@@ -1493,6 +1564,19 @@ impl Ai {
     /// its models and asks for the fills again.
     pub fn take_fill_short(&mut self) -> bool {
         std::mem::take(&mut self.fill_short)
+    }
+
+    /// Whether a removal was made below its size for the card's memory,
+    /// or one so made was taken from the fills kept, since this was last
+    /// asked, taken.
+    pub fn take_stepped_down(&mut self) -> bool {
+        std::mem::take(&mut self.stepped_down)
+    }
+
+    /// A picture an earlier walk kept, with a removal made below its
+    /// size in it, taken by this job: as [`Ai::take_stepped_down`] says.
+    pub fn step_down(&mut self) {
+        self.stepped_down = true;
     }
 
     /// Whether a learned mask was refused for the card's memory since
@@ -1576,12 +1660,19 @@ impl Ai {
     pub fn drop_sessions(&mut self) {
         let Ai {
             store: _,
+            follows_user: _,
+            store_seen: _,
+            masks_root: _,
             file: _,
             providers: _,
             depth: _,
+            depth_answer: _,
+            depth_failed: _,
+            depth_af: _,
             depth_session,
             depth_lenses: _,
             depth_kept: _,
+            depth_awaiting_fp16: _,
             depth_given: _,
             #[cfg(any(test, feature = "testing"))]
             depth_test_loaded,
@@ -1591,6 +1682,8 @@ impl Ai {
                 depth_by_test: _,
             #[cfg(any(test, feature = "testing"))]
                 depth_runs: _,
+            #[cfg(any(test, feature = "testing"))]
+                depth_short_by_test: _,
             subject,
             sam,
             sky,
@@ -1600,6 +1693,12 @@ impl Ai {
             fill,
             remove,
             fills_queued: _,
+            fill_room: _,
+            fill_available: _,
+            lent: _,
+            elsewhere: _,
+            shelf_let_go: _,
+            removes_ran,
             denoiser,
             denoiser_tiling: _,
             awaiting_fp16: _,
@@ -1607,9 +1706,12 @@ impl Ai {
             failed: _,
             windows: _,
             shown: _,
+            hidden_keys: _,
             refused: _,
             short_at_1024: _,
             due_at_512: _,
+            lama_past_four: _,
+            superseded: _,
             fill_fallback: _,
             preview: _,
             own_curve: _,
@@ -1636,6 +1738,8 @@ impl Ai {
                 scene_runs: _,
             #[cfg(any(test, feature = "testing"))]
                 fill_by_test: _,
+            #[cfg(any(test, feature = "testing"))]
+                f16_by_test: _,
             #[cfg(any(test, feature = "testing"))]
             free_memory_by_test,
             #[cfg(any(test, feature = "testing"))]
@@ -1655,6 +1759,12 @@ impl Ai {
             #[cfg(any(test, feature = "testing"))]
                 ran_at_by_test: _,
             #[cfg(any(test, feature = "testing"))]
+                rooms_by_test: _,
+            #[cfg(any(test, feature = "testing"))]
+                ways_by_test: _,
+            #[cfg(any(test, feature = "testing"))]
+            core_ml_by_test,
+            #[cfg(any(test, feature = "testing"))]
                 unet_by_test: _,
             short: _,
             fills_ran: _,
@@ -1663,6 +1773,7 @@ impl Ai {
             card_release: _,
             on_cpu: _,
             mask_cpu: _,
+            stepped_down: _,
             cpu_chosen,
             cpu_fallback: _,
             patience: _,
@@ -1682,14 +1793,21 @@ impl Ai {
         *denoiser = None;
         *sam3 = None;
         *depth_session = None;
+        // With every session gone, nothing of the remove's is held.
+        *removes_ran = false;
         #[cfg(any(test, feature = "testing"))]
         {
             *depth_test_loaded = false;
+            *core_ml_by_test = false;
         }
-        // A test's card has what its sessions held back.
+        // A test's card has what its sessions held back; on unified
+        // memory, with no card's figure, they are gone all the same.
         #[cfg(any(test, feature = "testing"))]
-        if let Some(free) = free_memory_by_test.as_mut() {
-            *free += std::mem::take(freed_by_test);
+        {
+            let freed = std::mem::take(freed_by_test);
+            if let Some(free) = free_memory_by_test.as_mut() {
+                *free += freed;
+            }
         }
     }
 
@@ -1698,12 +1816,19 @@ impl Ai {
     pub fn holds_sessions(&self) -> bool {
         let Ai {
             store: _,
+            follows_user: _,
+            store_seen: _,
+            masks_root: _,
             file: _,
             providers: _,
             depth: _,
+            depth_answer: _,
+            depth_failed: _,
+            depth_af: _,
             depth_session,
             depth_lenses: _,
             depth_kept: _,
+            depth_awaiting_fp16: _,
             depth_given: _,
             #[cfg(any(test, feature = "testing"))]
                 depth_test_loaded: _,
@@ -1713,6 +1838,8 @@ impl Ai {
                 depth_by_test: _,
             #[cfg(any(test, feature = "testing"))]
                 depth_runs: _,
+            #[cfg(any(test, feature = "testing"))]
+                depth_short_by_test: _,
             subject,
             sam,
             sky,
@@ -1722,6 +1849,12 @@ impl Ai {
             fill,
             remove,
             fills_queued: _,
+            fill_room: _,
+            fill_available: _,
+            lent: _,
+            elsewhere: _,
+            shelf_let_go: _,
+            removes_ran: _,
             denoiser,
             denoiser_tiling: _,
             awaiting_fp16: _,
@@ -1729,9 +1862,12 @@ impl Ai {
             failed: _,
             windows: _,
             shown: _,
+            hidden_keys: _,
             refused: _,
             short_at_1024: _,
             due_at_512: _,
+            lama_past_four: _,
+            superseded: _,
             fill_fallback: _,
             preview: _,
             own_curve: _,
@@ -1759,6 +1895,8 @@ impl Ai {
             #[cfg(any(test, feature = "testing"))]
                 fill_by_test: _,
             #[cfg(any(test, feature = "testing"))]
+                f16_by_test: _,
+            #[cfg(any(test, feature = "testing"))]
                 free_memory_by_test: _,
             #[cfg(any(test, feature = "testing"))]
             freed_by_test,
@@ -1777,6 +1915,12 @@ impl Ai {
             #[cfg(any(test, feature = "testing"))]
                 ran_at_by_test: _,
             #[cfg(any(test, feature = "testing"))]
+                rooms_by_test: _,
+            #[cfg(any(test, feature = "testing"))]
+                ways_by_test: _,
+            #[cfg(any(test, feature = "testing"))]
+            core_ml_by_test,
+            #[cfg(any(test, feature = "testing"))]
                 unet_by_test: _,
             short: _,
             fills_ran: _,
@@ -1785,6 +1929,7 @@ impl Ai {
             card_release: _,
             on_cpu: _,
             mask_cpu: _,
+            stepped_down: _,
             cpu_chosen: _,
             cpu_fallback: _,
             patience: _,
@@ -1805,7 +1950,7 @@ impl Ai {
             || depth_session.is_some();
         // A test's sessions are what it says they hold back.
         #[cfg(any(test, feature = "testing"))]
-        let held = held || *freed_by_test > 0;
+        let held = held || *freed_by_test > 0 || *core_ml_by_test;
         held
     }
 

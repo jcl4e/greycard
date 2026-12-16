@@ -398,16 +398,35 @@ fn donor_note(plan: &Plan, chosen: &[bool]) -> String {
     }
 }
 
-/// The Fit button's words, and the line under it: the groups checked
-/// are counted, the ones read only for a borrow are said, and when
-/// none is checked the reason it is off. `donors` is how many groups
-/// not checked are developed anyway because a checked one borrows from
-/// them.
-pub(crate) fn fit_label(checked: usize, have_groups: bool, donors: usize) -> (String, String) {
-    match (checked, have_groups) {
-        (0, true) => (tr!("Fit"), tr!("No group is checked.")),
-        (0, false) => (tr!("Fit"), String::new()),
-        (n, _) => {
+/// How many checked groups the run plans to fit or borrow for, by the
+/// plan the run itself follows: one it fits or borrows for. A checked
+/// group the plan skips (under [`fit::MIN_FRAMES`] with nothing to
+/// borrow, all from one folder, or a table left alone) is not counted;
+/// its line says why.
+fn fitting(plans: &[Plan], chosen: &[bool]) -> usize {
+    plans
+        .iter()
+        .zip(chosen)
+        .filter(|(p, c)| **c && matches!(p, Plan::Fit { .. } | Plan::Borrow { .. }))
+        .count()
+}
+
+/// The Fit button's words, and the line under it: the groups that will
+/// be fitted are counted ([`fitting`]), the ones read only for a borrow
+/// are said, and when none is checked the reason it is off. When groups
+/// are checked and none of them will be fitted, the button is off as at
+/// none, and the group lines say why. `donors` is how many groups not
+/// checked are developed anyway because a checked one borrows from them.
+pub(crate) fn fit_label(
+    checked: usize,
+    fitted: usize,
+    have_groups: bool,
+    donors: usize,
+) -> (String, String) {
+    match (fitted, checked, have_groups) {
+        (0, 0, true) => (tr!("Fit"), tr!("No group is checked.")),
+        (0, _, _) => (tr!("Fit"), String::new()),
+        (n, _, _) => {
             let note = if donors > 0 {
                 tr!("Also reads {n} unchecked group to borrow from."
                     | "Also reads {n} unchecked groups to borrow from." % donors)
@@ -510,12 +529,12 @@ fn show(st: &State, app: &App) {
                 })
                 .collect();
             app.set_match_groups(ModelRc::new(VecModel::from(rows)));
-            // Any checked group: one that will be skipped is still
-            // reported, and a run is how the user finds out which
-            // frames register.
-            let n = chosen.iter().filter(|c| **c).count();
+            // Only the checked groups the plan fits or borrows for: one
+            // it skips is said on its line, not promised on the button.
+            let checked = chosen.iter().filter(|c| **c).count();
+            let n = fitting(&plans, &chosen);
             let donors = plans.iter().filter(|p| matches!(p, Plan::Donor)).count();
-            let (label, note) = fit_label(n, !groups.is_empty(), donors);
+            let (label, note) = fit_label(checked, n, !groups.is_empty(), donors);
             app.set_match_fit_label(label.into());
             app.set_match_fit_note(if sheet.done {
                 done_note().into()
@@ -688,6 +707,14 @@ fn start_run(st: &mut State, app: &App) {
     show(st, app);
     app.set_match_progress(tr!("starting...").into());
     app.set_match_fraction(-1.0);
+    // On the jobs list, by thousandths of the run.
+    st.work.jobs.start_work(
+        tr!("Fit this camera's look"),
+        1000,
+        crate::jobs::Kind::Match,
+        true,
+    );
+    st.work.jobs.show(app);
     let app_weak = app.as_weak();
     // Each message is handled on the window's thread, in order.
     let post = move |message: Message| {
@@ -816,6 +843,18 @@ fn heard(st: &mut State, app: &App, generation: u64, message: Message) {
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed));
             if let Some((fraction, words)) = progress_view(stopped, &p) {
+                if let Some(id) = st.work.jobs.running_of(crate::jobs::Kind::Match) {
+                    let was = st
+                        .work
+                        .jobs
+                        .get(id)
+                        .map_or((0, String::new()), |j| (j.done, j.line.clone()));
+                    let done =
+                        fraction.map_or(was.0, |f| (f.clamp(0.0, 1.0) * 1000.0).round() as usize);
+                    let line = words.clone().unwrap_or(was.1);
+                    st.work.jobs.progress(id, done, line);
+                    st.work.jobs.show(app);
+                }
                 if let Some(fraction) = fraction {
                     app.set_match_fraction(fraction);
                 }
@@ -827,8 +866,19 @@ fn heard(st: &mut State, app: &App, generation: u64, message: Message) {
         Message::Finished { end, complete } => {
             // Whatever is still on its way is of a run that is over.
             st.camera_match.generation += 1;
-            st.camera_match.cancel = None;
+            let stopped = st
+                .camera_match
+                .cancel
+                .take()
+                .is_some_and(|c| c.load(Ordering::Relaxed));
             st.camera_match.done = complete;
+            if let Some(id) = st.work.jobs.running_of(crate::jobs::Kind::Match) {
+                if !complete && !stopped {
+                    st.work.jobs.mark_failed(id);
+                }
+                st.work.jobs.finish(id, stopped, end.clone());
+                st.work.jobs.show(app);
+            }
             app.set_match_fraction(-1.0);
             app.set_match_progress(end.into());
             show(st, app);
@@ -935,10 +985,14 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>) {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            let st = state.borrow();
+            let mut st = state.borrow_mut();
             if let Some(cancel) = &st.camera_match.cancel {
                 cancel.store(true, Ordering::Relaxed);
                 app.set_match_progress(stopping_words(st.camera_match.fitting).into());
+                if let Some(id) = st.work.jobs.running_of(crate::jobs::Kind::Match) {
+                    st.work.jobs.stopping(id);
+                    st.work.jobs.show(&app);
+                }
             }
         });
     }
@@ -1122,6 +1176,64 @@ mod tests {
         heard(&mut st, &app, 7, fit(7));
         assert_eq!(app.get_match_progress(), "Stopped. 1 written.");
         assert!(st.camera_match.cancel.is_none());
+    }
+
+    /// A run is a row on the jobs list: it moves with the sheet's bar
+    /// and words, its Stop is the sheet's, and it ends stopped, failed
+    /// when it ended short without a stop, or done.
+    #[test]
+    fn a_run_is_a_row_on_the_jobs_list() {
+        use slint::Model as _;
+        let app = crate::testing::window(0);
+        let (state, _worker) = crate::testing::state_for(&app, Vec::new());
+        let row = || app.get_jobs().row_data(0).expect("the run's row");
+        for (complete, stop, phase) in [
+            (true, false, "done"),
+            (false, true, "stopped"),
+            (false, false, "failed"),
+        ] {
+            let mut st = state.borrow_mut();
+            st.work.jobs = Default::default();
+            let cancel = Arc::new(AtomicBool::new(false));
+            st.camera_match.cancel = Some(cancel.clone());
+            st.camera_match.generation = 7;
+            st.work.jobs.start_work(
+                "Fit this camera's look".into(),
+                1000,
+                crate::jobs::Kind::Match,
+                true,
+            );
+            heard(
+                &mut st,
+                &app,
+                7,
+                Message::Progress(Progress::Frame {
+                    group: "g".into(),
+                    index: 5,
+                    of: 10,
+                    done: 5,
+                    total: 10,
+                }),
+            );
+            assert_eq!(row().progress, 0.5);
+            assert_eq!(row().line, app.get_match_progress());
+            drop(st);
+            if stop {
+                app.invoke_match_cancel();
+                assert_eq!(row().phase, "stopping");
+            }
+            heard(
+                &mut state.borrow_mut(),
+                &app,
+                7,
+                Message::Finished {
+                    end: "the end".into(),
+                    complete,
+                },
+            );
+            assert_eq!(row().phase, phase);
+            assert_eq!(row().line, "The end");
+        }
     }
 
     /// A run that goes to its end leaves Fit off, Close the sheet's
@@ -1447,16 +1559,69 @@ mod tests {
 
     #[test]
     fn the_button_counts_the_groups_checked_and_says_why_it_is_off() {
-        assert_eq!(fit_label(3, true, 0).0, "Fit 3 groups");
-        assert_eq!(fit_label(3, true, 0).1, "");
-        let (label, note) = fit_label(2, true, 1);
+        assert_eq!(fit_label(3, 3, true, 0).0, "Fit 3 groups");
+        assert_eq!(fit_label(3, 3, true, 0).1, "");
+        let (label, note) = fit_label(2, 2, true, 1);
         assert_eq!(label, "Fit 2 groups");
         assert!(note.starts_with("Also reads 1 unchecked group"), "{note}");
-        assert_eq!(fit_label(1, true, 0).0, "Fit 1 group");
-        let (label, note) = fit_label(0, true, 0);
+        assert_eq!(fit_label(1, 1, true, 0).0, "Fit 1 group");
+        // Checked groups the run skips are not counted.
+        assert_eq!(fit_label(3, 1, true, 0).0, "Fit 1 group");
+        let (label, note) = fit_label(0, 0, true, 0);
         assert_eq!(label, "Fit");
         assert!(note.contains("No group is checked"), "{note}");
-        assert_eq!(fit_label(0, false, 0), ("Fit".to_string(), String::new()));
+        assert_eq!(
+            fit_label(0, 0, false, 0),
+            ("Fit".to_string(), String::new())
+        );
+        // Checked, none to fit: off, and not "none checked".
+        assert_eq!(fit_label(2, 0, true, 0), ("Fit".to_string(), String::new()));
+    }
+
+    /// A checked group under the frames a fit needs, with no body of
+    /// its style to borrow from, is skipped by the run, so the button
+    /// does not count it; with only such groups checked it is off.
+    #[test]
+    fn the_button_counts_only_the_groups_the_run_fits() {
+        let app = crate::testing::window(0);
+        let (state, _worker) = crate::testing::state_for(&app, Vec::new());
+        let small = |camera: &str, style: &str| {
+            let mut g = group(camera, &["a", "b"], MIN_FRAMES - 1, MIN_FRAMES - 1);
+            g.style = style.into();
+            g
+        };
+        let sheet = |groups: Vec<Group>| Sheet {
+            survey: Some(Survey {
+                groups,
+                unread: 0,
+                no_style: 0,
+            }),
+            curve: greycard_edit::DisplayCurve::Channels,
+            ..Default::default()
+        };
+        // One that fits, two too small with nobody of their style to
+        // borrow from.
+        state.borrow_mut().camera_match = sheet(vec![
+            group("Canon EOS R6m2", &["a", "b"], 30, 30),
+            small("Canon EOS R5m2", "Canon Standard"),
+            small("Canon EOS R8", "Canon Neutral"),
+        ]);
+        show(&state.borrow(), &app);
+        assert!(app.get_match_groups().iter().all(|g| g.checked));
+        assert_eq!(app.get_match_fit_label(), "Fit 1 group");
+        assert!(app.get_match_can_fit());
+        // Only the small ones: nothing to fit, so off as at none.
+        state.borrow_mut().camera_match = sheet(vec![
+            small("Canon EOS R5m2", "Canon Standard"),
+            small("Canon EOS R8", "Canon Neutral"),
+        ]);
+        show(&state.borrow(), &app);
+        assert!(app.get_match_groups().iter().all(|g| g.checked));
+        assert_eq!(app.get_match_fit_label(), "Fit");
+        assert!(!app.get_match_can_fit());
+        assert_eq!(app.get_match_fit_note(), "");
+        let rows: Vec<_> = app.get_match_groups().iter().collect();
+        assert!(rows[0].text.contains("skipped"), "{}", rows[0].text);
     }
 
     #[test]

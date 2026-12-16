@@ -134,8 +134,9 @@ pub(super) struct Unwritten {
 }
 
 impl Unwritten {
-    /// The file encoded and written.
-    pub fn write(&self) -> Result<(), String> {
+    /// The file encoded and written: its size and the BLAKE3 of its
+    /// bytes, in hex, hashed as they went to the disk.
+    pub fn write(&self) -> Result<(u64, String), String> {
         write_rendered(&self.rendered, &self.edit, &self.written, self.lens.clone())
     }
 
@@ -364,6 +365,8 @@ pub(super) fn walk_for_export(
         Step::Keep(_) => false,
         _ => true,
     });
+    // The frame's depth, made before the walk where a stage reads it.
+    let depth_left_out = models.depth_for_export(&mut steps);
     let plan = plan(&steps, &purpose, gpu.is_some());
     let hold = ExportHold {
         stop: models.stop.clone(),
@@ -378,6 +381,11 @@ pub(super) fn walk_for_export(
     })?;
     drop(input);
     debug_assert!(walked.without.is_empty(), "an export runs its fills");
+    // A removal made below its size in a picture an earlier walk kept:
+    // said to the worker as one made now is.
+    if walked.meta.stepped_down {
+        models.step_down();
+    }
     // Canceled in its last stage or its masks, after the walk's last
     // check: stopped, whatever it met on the way, so a canceled frame
     // short of the card is never failed and tried again.
@@ -427,6 +435,7 @@ pub(super) fn walk_for_export(
     left_out.extend(super::masks::profile_left_out(edit, facts.is_raw()));
     left_out.extend(super::masks::look_left_out(edit));
     left_out.extend(masks);
+    left_out.extend(depth_left_out);
     let mut walked = walked;
     // Neither is read by the finish: the base the masks were made on,
     // and the sharpen's blend, which the viewport alone paints.
@@ -461,21 +470,28 @@ pub(super) fn walk_for_export(
 
 /// The file of `rendered`, finished under `edit`, as `written` says:
 /// the source's EXIF with its capture times moved by the frame's time
-/// shift and `lens` named where the source names none, and its name
-/// and edit as where it came from.
+/// shift and `lens` named where the source names none (and, still
+/// none, named from its lens specification), and its name
+/// and edit as where it came from. Its size and hash, as
+/// [`Unwritten::write`] says.
 fn write_rendered(
     rendered: &greycard_render::export::Rendered,
     edit: &Edit,
     written: &Written,
     lens: Option<greycard_core::exif::LensName>,
-) -> Result<(), String> {
+) -> Result<(u64, String), String> {
     let shifted = written.metadata.as_deref().map(|m| {
         let mut m = greycard_core::exif::with_capture_shifted(m, written.time_shift);
         if let Some(lens) = &lens {
             greycard_core::exif::name_lens(&mut m, lens);
         }
+        greycard_core::exif::name_lens_from_spec(&mut m);
         m
     });
+    let focal_length_35mm = written
+        .source
+        .as_deref()
+        .and_then(greycard_core::decode::focal_length_35mm);
     let origin = greycard_render::export::Origin {
         source_name: written
             .source
@@ -484,22 +500,27 @@ fn write_rendered(
             .map(|n| n.to_string_lossy().into_owned()),
         edit: Some(edit.to_json()),
         said: written.said.clone(),
+        focal_length_35mm,
     };
     let started = Instant::now();
-    greycard_render::export::write(
+    let mut proof = (0, String::new());
+    greycard_render::export::write_seen(
         rendered,
         // The sheet's words in the file's XMP as the frame was made.
         &written.settings.for_edit(edit),
         &written.path,
         shifted.as_ref(),
         &origin,
+        |bytes| {
+            proof = (bytes.len() as u64, blake3::hash(bytes).to_hex().to_string());
+        },
     )
     .map_err(|e| format!("{e:#}"))?;
     tracing::info!(
         "encoded and written in {:.2} s",
         started.elapsed().as_secs_f64()
     );
-    Ok(())
+    Ok(proof)
 }
 
 #[cfg(test)]
@@ -520,6 +541,7 @@ mod tests {
                 width: 100,
                 height: 50,
                 pixels,
+                picture: None,
             },
             edit: Edit::default(),
             written: Written {
@@ -576,6 +598,7 @@ mod tests {
             width: 2,
             height: 1,
             pixels: greycard_render::export::Pixels::Eight(vec![128; 6]),
+            picture: None,
         };
         let settings = greycard_render::export::Settings::default();
         let picked = LensName {

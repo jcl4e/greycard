@@ -822,37 +822,37 @@ impl From<LineIn> for Line {
 /// A line as the file has it, written: every state as written, under
 /// the keys and in the order a line has always been written with.
 #[derive(Serialize)]
-struct LineOut<'a> {
+pub(crate) struct LineOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    current: Option<&'a serde_json::Value>,
+    pub(crate) current: Option<&'a serde_json::Value>,
     #[serde(rename = "step", skip_serializing_if = "Option::is_none")]
-    current_label: &'a Option<String>,
+    pub(crate) current_label: &'a Option<String>,
     #[serde(rename = "exported", skip_serializing_if = "Vec::is_empty")]
-    current_exports: &'a Vec<Exported>,
+    pub(crate) current_exports: &'a Vec<Exported>,
     #[serde(rename = "handed_over", skip_serializing_if = "Vec::is_empty")]
-    current_handed: &'a Vec<HandedOver>,
+    pub(crate) current_handed: &'a Vec<HandedOver>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    last_export: &'a Option<Exported>,
+    pub(crate) last_export: &'a Option<Exported>,
     #[serde(rename = "id", skip_serializing_if = "Option::is_none")]
-    current_id: &'a Option<String>,
+    pub(crate) current_id: &'a Option<String>,
     #[serde(rename = "parent", skip_serializing_if = "Option::is_none")]
-    current_parent: &'a Option<String>,
+    pub(crate) current_parent: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    history: Option<&'a Vec<Step>>,
+    pub(crate) history: Option<&'a Vec<Step>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    undone: Vec<String>,
+    pub(crate) undone: Vec<String>,
     #[serde(skip_serializing_if = "str::is_empty")]
-    line_id: &'a str,
+    pub(crate) line_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    head_at: Option<&'a HeadAt>,
+    pub(crate) head_at: Option<&'a HeadAt>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    snapshots: Option<&'a Vec<Snapshot>>,
+    pub(crate) snapshots: Option<&'a Vec<Snapshot>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    snapshots_removed: &'a BTreeMap<String, u64>,
+    pub(crate) snapshots_removed: &'a BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cleared: Option<&'a BTreeMap<String, u64>>,
+    pub(crate) cleared: Option<&'a BTreeMap<String, u64>>,
     #[serde(skip_serializing_if = "Sources::is_empty")]
-    sources: &'a Sources,
+    pub(crate) sources: &'a Sources,
 }
 
 impl Serialize for Line {
@@ -1185,9 +1185,69 @@ pub struct Exported {
     /// When it was written, seconds since the Unix epoch.
     #[serde(default, deserialize_with = "meta::loose")]
     pub at: u64,
+    /// The fingerprint of everything the export made the file from
+    /// (`greycard_engine::fingerprint`); none when it went without
+    /// something the edit names, so no later export takes it as current.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "meta::loose"
+    )]
+    pub fingerprint: Option<String>,
+    /// The size in bytes of the file written: the cheap check before
+    /// [`Self::hash`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "meta::loose"
+    )]
+    pub bytes: Option<u64>,
+    /// BLAKE3 of the bytes written, in hex: whether the file there now
+    /// is the one this export wrote. A record without it never lets an
+    /// export pass the file over.
+    ///
+    /// These three are the sidecar's alone, under no level: a build from
+    /// before them reads the record without them and drops them at its
+    /// next save, and the record then proves nothing.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "meta::loose"
+    )]
+    pub hash: Option<String>,
 }
 
 impl Exported {
+    /// Whether `other` is this export as another copy of the sidecar
+    /// keeps it: the same file, preset, and time, with the proofs above
+    /// the same wherever both copies have them. A build from before the
+    /// proofs drops them, and its copy is still this export.
+    pub fn is(&self, other: &Exported) -> bool {
+        fn agree<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
+            a.is_none() || b.is_none() || a == b
+        }
+        self.file == other.file
+            && self.preset == other.preset
+            && self.at == other.at
+            && agree(&self.fingerprint, &other.fingerprint)
+            && agree(&self.bytes, &other.bytes)
+            && agree(&self.hash, &other.hash)
+    }
+
+    /// The proofs `other` ([`Self::is`] this export) has and this copy
+    /// lost.
+    pub fn take_proofs(&mut self, other: &Exported) {
+        if self.fingerprint.is_none() {
+            self.fingerprint.clone_from(&other.fingerprint);
+        }
+        if self.bytes.is_none() {
+            self.bytes = other.bytes;
+        }
+        if self.hash.is_none() {
+            self.hash.clone_from(&other.hash);
+        }
+    }
+
     /// The file's name, without its folder.
     pub fn file_name(&self) -> &str {
         Path::new(&self.file)
@@ -1276,28 +1336,32 @@ impl PartialEq<Edit> for Step {
     }
 }
 
+/// A history entry as the file has it, written: its state's keys and
+/// these beside them, the census's (`sidecar/census.rs`) as well as the
+/// struct's.
+#[derive(Serialize)]
+pub(crate) struct StepOut<'a> {
+    #[serde(flatten)]
+    pub(crate) edit: &'a serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) step: &'a Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) exported: &'a Vec<Exported>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) handed_over: &'a Vec<HandedOver>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) parent: &'a Option<String>,
+}
+
 impl Serialize for Step {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Out<'a> {
-            #[serde(flatten)]
-            edit: &'a serde_json::Value,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            step: &'a Option<String>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            exported: &'a Vec<Exported>,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            handed_over: &'a Vec<HandedOver>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            id: &'a Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            parent: &'a Option<String>,
-        }
         let written = self.written.sparse(&self.edit);
-        Out {
+        StepOut {
             edit: &written.1,
             step: &self.label,
             exported: &self.exports,
@@ -1558,22 +1622,25 @@ fn fill_snapshot_ids(snapshots: &mut [Snapshot]) {
     }
 }
 
+/// A snapshot as the file has it, written: its keys, the census's
+/// (`sidecar/census.rs`) as well as the struct's.
+#[derive(Serialize)]
+pub(crate) struct SnapshotOut<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) name: &'a str,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) named: u64,
+    pub(crate) taken: u64,
+    pub(crate) edit: &'a serde_json::Value,
+}
+
 impl Serialize for Snapshot {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Out<'a> {
-            id: &'a str,
-            name: &'a str,
-            #[serde(skip_serializing_if = "is_zero")]
-            named: u64,
-            taken: u64,
-            edit: &'a serde_json::Value,
-        }
         let written = self.written.sparse(&self.edit);
-        Out {
+        SnapshotOut {
             id: &self.id,
             name: &self.name,
             named: self.named,
@@ -2533,6 +2600,41 @@ impl Line {
         {
             self.last_export = Some(exported);
         }
+    }
+
+    fn all_exports(&self) -> impl Iterator<Item = &Exported> {
+        self.history
+            .iter()
+            .flat_map(|s| s.exports.iter())
+            .chain(self.current_exports.iter())
+            .chain(self.redo.iter().flat_map(|s| s.exports.iter()))
+            .chain(self.last_export.iter())
+    }
+
+    /// Every export record on this line whose `file` names `path`, in
+    /// no order: which of them wrote the file there is the hash's to say
+    /// ([`Exported::hash`]), never the time, as two machines' clocks may
+    /// disagree. The file names are compared first, so a record of
+    /// another file costs no look at the disk; two paths of one name
+    /// spelled otherwise are resolved, `path` once.
+    pub fn exports_for_path<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> impl Iterator<Item = &'a Exported> + 'a {
+        let resolved = std::cell::OnceCell::new();
+        self.all_exports().filter(move |e| {
+            let file = Path::new(&e.file);
+            if file.file_name() != path.file_name() {
+                return false;
+            }
+            if file == path {
+                return true;
+            }
+            let Some(path) = resolved.get_or_init(|| path.canonicalize().ok()) else {
+                return false;
+            };
+            file.canonicalize().is_ok_and(|f| f == *path)
+        })
     }
 
     /// The state at `index` among [`Self::states`], oldest first.
@@ -3745,6 +3847,9 @@ mod tests {
             file: "/out/IMG_0001.jpg".into(),
             preset: Some("Web".into()),
             at: 1_790_000_000,
+            fingerprint: None,
+            bytes: None,
+            hash: None,
         };
         let mut sidecar = Sidecar::default();
         sidecar.record(exposed(1.0));
@@ -3791,6 +3896,9 @@ mod tests {
                 file: "a.jpg".into(),
                 preset: None,
                 at: 0,
+                fingerprint: None,
+                bytes: None,
+                hash: None,
             }]
         );
     }
@@ -3801,92 +3909,100 @@ mod tests {
     /// for key.
     #[test]
     fn hand_overs_round_trip_and_an_older_build_reads_past_them() {
-        let exposed = |ev: f32| {
-            let mut e = Edit::default();
-            e.light.exposure = ev;
-            e
-        };
-        let to = |app: &str, at: u64| HandedOver {
-            app: app.into(),
-            at,
-        };
-        let mut sidecar = Sidecar::default();
-        sidecar.record(exposed(1.0));
-        sidecar.record(exposed(2.0));
-        let web = Exported {
-            file: "/out/IMG_0001.jpg".into(),
-            preset: None,
-            at: 30,
-        };
-        assert!(sidecar.record_export(&exposed(1.0), web.clone()));
-        let without = serde_json::to_value(&sidecar).unwrap();
-        assert!(sidecar.record_handed(&exposed(1.0), to("PureRAW", 20)));
-        assert!(sidecar.record_handed(&exposed(1.0), to("Photo AI", 40)));
-        assert!(sidecar.record_handed(&exposed(2.0), to("PureRAW", 50)));
-        assert!(!sidecar.record_handed(&exposed(9.0), to("PureRAW", 60)));
-        assert_eq!(sidecar.last_export, Some(web));
-        // Nothing is a step: undo and redo carry them with their state.
-        assert!(sidecar.undo());
-        assert_eq!(sidecar.handed(2).len(), 1);
-        assert!(sidecar.redo());
-        // Each a row above its state, by time among the exports.
-        assert_eq!(
-            sidecar.rows(),
-            [
-                Row::Handed {
-                    state: 2,
-                    handed: 0
-                },
-                Row::State(2),
-                Row::Handed {
-                    state: 1,
-                    handed: 1
-                },
-                Row::Exported {
-                    state: 1,
-                    export: 0
-                },
-                Row::Handed {
-                    state: 1,
-                    handed: 0
-                },
-                Row::State(1),
-                Row::State(0),
-            ]
-        );
-        let json = serde_json::to_string(&sidecar).unwrap();
-        let back: Sidecar = crate::sidecar::plain(&json).unwrap();
-        assert_eq!(back, sidecar);
+        // One clock for the test: the sidecar before the hand-overs is
+        // compared whole with the one after, and a record between them
+        // stamps the head's time.
+        crate::testing::fixed(1_000, "desk", || {
+            let exposed = |ev: f32| {
+                let mut e = Edit::default();
+                e.light.exposure = ev;
+                e
+            };
+            let to = |app: &str, at: u64| HandedOver {
+                app: app.into(),
+                at,
+            };
+            let mut sidecar = Sidecar::default();
+            sidecar.record(exposed(1.0));
+            sidecar.record(exposed(2.0));
+            let web = Exported {
+                file: "/out/IMG_0001.jpg".into(),
+                preset: None,
+                at: 30,
+                fingerprint: None,
+                bytes: None,
+                hash: None,
+            };
+            assert!(sidecar.record_export(&exposed(1.0), web.clone()));
+            let without = serde_json::to_value(&sidecar).unwrap();
+            assert!(sidecar.record_handed(&exposed(1.0), to("PureRAW", 20)));
+            assert!(sidecar.record_handed(&exposed(1.0), to("Photo AI", 40)));
+            assert!(sidecar.record_handed(&exposed(2.0), to("PureRAW", 50)));
+            assert!(!sidecar.record_handed(&exposed(9.0), to("PureRAW", 60)));
+            assert_eq!(sidecar.last_export, Some(web));
+            // Nothing is a step: undo and redo carry them with their state.
+            assert!(sidecar.undo());
+            assert_eq!(sidecar.handed(2).len(), 1);
+            assert!(sidecar.redo());
+            // Each a row above its state, by time among the exports.
+            assert_eq!(
+                sidecar.rows(),
+                [
+                    Row::Handed {
+                        state: 2,
+                        handed: 0
+                    },
+                    Row::State(2),
+                    Row::Handed {
+                        state: 1,
+                        handed: 1
+                    },
+                    Row::Exported {
+                        state: 1,
+                        export: 0
+                    },
+                    Row::Handed {
+                        state: 1,
+                        handed: 0
+                    },
+                    Row::State(1),
+                    Row::State(0),
+                ]
+            );
+            let json = serde_json::to_string(&sidecar).unwrap();
+            let back: Sidecar = crate::sidecar::plain(&json).unwrap();
+            assert_eq!(back, sidecar);
 
-        // A build from before reads none of a key it does not know, on
-        // the line or a state: what it reads is the file without them.
-        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        let o = value.as_object_mut().unwrap();
-        assert!(o.remove("handed_over").is_some());
-        for s in o["history"].as_array_mut().unwrap() {
-            s.as_object_mut().unwrap().remove("handed_over");
-        }
-        assert_eq!(value, without);
-        #[derive(Deserialize)]
-        struct Before {
-            current: Edit,
-            history: Vec<Edit>,
-            #[serde(default)]
-            exported: Vec<Exported>,
-        }
-        let before: Before = serde_json::from_str(&json).unwrap();
-        assert_eq!(before.current, exposed(2.0));
-        assert_eq!(before.history, vec![Edit::default(), exposed(1.0)]);
-        assert!(before.exported.is_empty());
+            // A build from before reads none of a key it does not know, on
+            // the line or a state: what it reads is the file without them.
+            let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let o = value.as_object_mut().unwrap();
+            assert!(o.remove("handed_over").is_some());
+            for s in o["history"].as_array_mut().unwrap() {
+                s.as_object_mut().unwrap().remove("handed_over");
+            }
+            assert_eq!(value, without);
+            #[derive(Deserialize)]
+            struct Before {
+                current: Edit,
+                history: Vec<Edit>,
+                #[serde(default)]
+                exported: Vec<Exported>,
+            }
+            let before: Before = serde_json::from_str(&json).unwrap();
+            assert_eq!(before.current, exposed(2.0));
+            assert_eq!(before.history, vec![Edit::default(), exposed(1.0)]);
+            assert!(before.exported.is_empty());
 
-        // Read loosely, a record at a time.
-        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        value["handed_over"] = serde_json::json!([{"app": 3}, {"app": "x", "at": "noon"}]);
-        value["history"][1]["handed_over"] = serde_json::json!("lots");
-        let back: Sidecar = crate::sidecar::plain_value(value).unwrap();
-        assert_eq!(back.current_handed, [to("x", 0)]);
-        assert!(back.history[1].handed.is_empty());
-        assert_eq!(back.history[1].exports.len(), 1);
+            // Read loosely, a record at a time.
+            let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            value["handed_over"] = serde_json::json!([{"app": 3}, {"app": "x", "at": "noon"}]);
+            value["history"][1]["handed_over"] = serde_json::json!("lots");
+            let back: Sidecar = crate::sidecar::plain_value(value).unwrap();
+            assert_eq!(back.current_handed, [to("x", 0)]);
+            assert!(back.history[1].handed.is_empty());
+            assert_eq!(back.history[1].exports.len(), 1);
+        });
     }
 
     /// A chosen source changes no state as written (§724): states that
@@ -4548,6 +4664,9 @@ mod tests {
             file: "out.jpg".into(),
             preset: None,
             at: 1,
+            fingerprint: None,
+            bytes: None,
+            hash: None,
         };
         assert!(s.record_export(&edit, out));
         assert!(rest(&mut s, flip_lens));

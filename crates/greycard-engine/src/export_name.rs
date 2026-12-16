@@ -1,8 +1,8 @@
 //! The export sheet's Name: each frame's file name, without its
 //! extension, from the pattern, the tokens filled from the frame.
 //!
-//! `{name}` and `{seq}` need nothing but the frame's place; `{date}`
-//! and `{camera}` need the frame's [`Shot`], which the window takes
+//! `{name}` and `{seq}` need nothing but the frame's place; the date
+//! tokens and `{camera}` need the frame's [`Shot`], which the window takes
 //! from the library's index and reads from the file only for a frame
 //! the index has no row for ([`read_shot`]). The pattern `{name}`
 //! names each file exactly as its source is named, as exports always
@@ -12,12 +12,13 @@ use crate::naming::{self, Day, EXPORT_TOKENS, Fields, PatternError};
 use crate::sheet::NAME;
 use std::path::{Path, PathBuf};
 
-/// What `{date}` and `{camera}` fill from: the camera's own capture
+/// What the date tokens and `{camera}` fill from: the camera's own capture
 /// time, in EXIF's or the index's form, and the camera as the panel
 /// names it (make and model, the make not said twice).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Shot {
     pub taken: Option<String>,
+    pub milliseconds: Option<u16>,
     pub camera: String,
 }
 
@@ -34,6 +35,11 @@ pub fn wants_shot(pattern: &str) -> bool {
 /// Whether the pattern needs a frame's capture day, and so its shift.
 pub fn wants_date(pattern: &str) -> bool {
     pattern.contains("{date")
+        || [
+            "{yyyy}", "{mm}", "{dd}", "{hours}", "{mins}", "{secs}", "{ms}",
+        ]
+        .iter()
+        .any(|token| pattern.contains(token))
 }
 
 /// A frame's [`Shot`] from the file itself, for one the index has no
@@ -51,9 +57,17 @@ pub fn read_shot(path: &Path) -> Shot {
     match read {
         Ok(Ok(p)) => Shot {
             taken: p.taken,
+            milliseconds: p.milliseconds,
             camera: greycard_core::raw::camera_name(&p.make, &p.model),
         },
-        _ => Shot::default(),
+        Ok(Err(e)) => {
+            tracing::warn!("export name: reading {}: {e}", path.display());
+            Shot::default()
+        }
+        Err(_) => {
+            tracing::warn!("export name: reading {} panicked", path.display());
+            Shot::default()
+        }
     }
 }
 
@@ -77,23 +91,33 @@ fn fields(source: &Path, shot: Option<&Shot>, shift: i64, seq: usize) -> Fields 
         };
         return Fields {
             day,
+            milliseconds: 0,
             name,
             camera: String::new(),
             seq,
+            total: 0,
+            date_seq: 1,
             folder: String::new(),
         };
     };
-    let day = shot
+    let taken = shot
         .taken
         .as_deref()
         .and_then(|t| greycard_core::exif::shifted(t, shift))
-        .and_then(|t| Day::from_exif(&t))
-        .unwrap_or_else(|| modified_day(source));
+        .and_then(|t| Day::from_exif(&t));
+    let day = taken.unwrap_or_else(|| modified_day(source));
     Fields {
         day,
+        milliseconds: if taken.is_some() {
+            shot.milliseconds.unwrap_or(0)
+        } else {
+            0
+        },
         name,
         camera: shot.camera.clone(),
         seq,
+        total: 0,
+        date_seq: 1,
         folder: String::new(),
     }
 }
@@ -184,9 +208,12 @@ pub fn refused(pattern: &str) -> bool {
             minute: 0,
             second: 0,
         },
+        milliseconds: 0,
         name: "IMG_0001".into(),
         camera: "Camera".into(),
         seq: 1,
+        total: 0,
+        date_seq: 1,
         folder: String::new(),
     };
     naming::export_stem(read(pattern), &sample, 1).is_err()
@@ -225,6 +252,25 @@ mod tests {
         assert_eq!(stem("{name}", odd, None, 0, 1, 1).unwrap(), ".CON");
     }
 
+    #[test]
+    fn time_tokens_use_the_shifted_capture_time() {
+        let p = Path::new("/nowhere/IMG.CR3");
+        let shot = Shot {
+            taken: Some("2026:12:31 23:59:59".into()),
+            milliseconds: Some(7),
+            camera: String::new(),
+        };
+        let pattern = "{yyyy}{mm}{dd}-{hours}{mins}{secs}-{ms}";
+        for token in ["{hours}", "{mins}", "{secs}", "{ms}"] {
+            assert!(wants_date(token), "{token} needs the shifted capture time");
+            assert!(!refused(token), "{token} should be accepted");
+        }
+        assert_eq!(
+            stem(pattern, p, Some(&shot), 2, 1, 1).unwrap(),
+            "20270101-000001-007"
+        );
+    }
+
     /// The day is the capture time moved by the shift, in either
     /// spelling; with none, the file's day, and with no file, today's.
     #[test]
@@ -232,6 +278,7 @@ mod tests {
         let p = Path::new("/nowhere/IMG_0042.CR3");
         let shot = Shot {
             taken: Some("2026:10:30 23:30:00".into()),
+            milliseconds: None,
             camera: "Canon EOS R5".into(),
         };
         let at = |shot: &Shot, shift| stem("{date} {camera}", p, Some(shot), shift, 1, 1);
@@ -250,6 +297,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn date_parts_name_each_frames_shifted_capture_day() {
+        let pattern = "{yyyy}/{mm}/{yyyy}-{mm}-{dd}-{name}";
+        for token in ["{yyyy}", "{mm}", "{dd}"] {
+            assert!(wants_date(token), "{token} needs the capture day");
+            assert!(wants_shot(token), "{token} needs the shot");
+            assert!(!refused(token), "{token} is a valid export name");
+        }
+        let frames = vec![
+            (
+                PathBuf::from("/nowhere/A.CR3"),
+                Some(Shot {
+                    taken: Some("2026:12:31 23:30:00".into()),
+                    milliseconds: None,
+                    camera: String::new(),
+                }),
+                3600, // Deliberately do a 3600 second shift to test date rollover
+            ),
+            (
+                PathBuf::from("/nowhere/B.CR3"),
+                Some(Shot {
+                    taken: Some("2026-09-04 12:00:00".into()),
+                    milliseconds: None,
+                    camera: String::new(),
+                }),
+                0,
+            ),
+        ];
+        let (names, problem) = stems(pattern, &frames);
+        assert_eq!(names, ["2027/01/2027-01-01-A", "2026/09/2026-09-04-B"]);
+        assert_eq!(problem, None);
+    }
+
     /// The time of day is the shifted capture time's, and a shift
     /// across midnight moves the day with it, either way.
     #[test]
@@ -257,6 +337,7 @@ mod tests {
         let p = Path::new("/nowhere/IMG_0042.CR3");
         let shot = Shot {
             taken: Some("2026:12:31 23:30:15".into()),
+            milliseconds: None,
             camera: String::new(),
         };
         let at = |shift| stem("{date:%Y%m%d-%H%M%S}", p, Some(&shot), shift, 1, 1).unwrap();
@@ -310,9 +391,14 @@ mod tests {
         // A capture time that is no date falls back the same way.
         let junk = Shot {
             taken: Some("    :  :     ".into()),
+            milliseconds: None,
             camera: String::new(),
         };
         assert_eq!(stem(pattern, &file, Some(&junk), 0, 1, 1).unwrap(), want);
+        assert_eq!(
+            stem("{yyyy}/{mm}/{dd}", &file, Some(&junk), 0, 1, 1).unwrap(),
+            local.format("%Y/%m/%d").to_string()
+        );
         crate::testing::remove_dir_retry(&dir);
         let epoch = Day {
             year: 1970,
@@ -345,7 +431,18 @@ mod tests {
         let (stems_got, problem) = stems("{seq}_{name}", &frames);
         assert_eq!(stems_got, ["1_A", "2_B"]);
         assert_eq!(problem, None);
-        assert!(refused("{yyyy}") && refused("{name") && refused(" . "));
+        // `{yyyy}` is a token now; `{folder}` is still the import's alone.
+        assert!(refused("{folder}") && refused("{name") && refused(" . "));
         assert!(!refused("") && !refused("{date:%Y%m%d}-{seq:7}"));
+    }
+
+    #[test]
+    fn total_is_the_size_of_each_export_set() {
+        let frames: Vec<Frame> = vec![
+            (PathBuf::from("/nowhere/A.CR3"), None, 0),
+            (PathBuf::from("/nowhere/B.CR3"), None, 0),
+        ];
+        assert_eq!(stems("{seq} of {total}", &frames).0, ["1 of 2", "2 of 2"]);
+        assert_eq!(stems("{seq} of {total}", &frames[..1]).0, ["1 of 1"]);
     }
 }

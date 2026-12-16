@@ -210,6 +210,41 @@ impl<T> Slot<T> {
         out
     }
 
+    /// [`Slot::prepare`] where nothing else is there: `None`, and nothing
+    /// opened or let go, when one for another path is held, lent, or
+    /// being opened. On unified memory a UNet opened ahead beside one
+    /// let go would load beside the buffers ONNX Runtime keeps of it;
+    /// the removal's own fit lets those go first.
+    pub(crate) fn prepare_alone<E>(
+        &self,
+        path: &Path,
+        open: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<bool>, E> {
+        let entry = self.lock();
+        match entry.as_ref() {
+            Some(e) if e.path == path => return Ok(Some(false)),
+            Some(_) => return Ok(None),
+            None => {}
+        }
+        let (mut entry, opened) = self.open_at(entry, path, open);
+        let out = match opened {
+            Ok(value) => {
+                *entry = Some(Entry {
+                    path: path.to_path_buf(),
+                    state: State::Ready(value),
+                });
+                Ok(Some(true))
+            }
+            Err(e) => {
+                *entry = None;
+                Err(e)
+            }
+        };
+        drop(entry);
+        self.changed.notify_all();
+        out
+    }
+
     /// `open` run with the entry marked as opening at `path`, and the
     /// lock taken again after it. Should `open` panic, the mark is
     /// taken down and the waiters woken, so the next asks afresh
@@ -250,6 +285,11 @@ impl<T> Slot<T> {
     /// Whether one is held or being opened at `path`.
     pub(crate) fn holds(&self, path: &Path) -> bool {
         self.lock().as_ref().is_some_and(|e| e.path == path)
+    }
+
+    /// Whether one is there at any path, open, lent, or being opened.
+    pub(crate) fn holds_any(&self) -> bool {
+        self.lock().is_some()
     }
 
     /// Whether one is open at `path`, held or lent: not one still being

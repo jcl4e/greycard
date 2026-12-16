@@ -63,10 +63,9 @@
 # packaged binaries are started on the runner, and the tarball goes up
 # with the AppImage only once both are built and checked, so a leg
 # that fails anywhere ships nothing, as the Windows on ARM leg does.
-# Nobody has run its package on an ARM Linux machine, so it may fail
-# without holding up the others (tentative: true, read by
-# continue-on-error), as the Windows on ARM leg may, and its row
-# stops it after three hours rather than GitHub's six.
+# Its package shipped with 0.14.0 and 0.14.1 and is in use, so it is
+# no longer tentative: a failure holds the release up, as the x86-64
+# leg's does.
 # aarch64-linux-package.yml builds the same package by hand from any
 # branch.
 #
@@ -182,14 +181,12 @@ jobs:
             host: x86_64-apple-darwin
             runtime: prebuilt
             tentative: true
-          # pyke's CPU-only runtime and no Dawn, and allowed to fail:
-          # see the header.
+          # pyke's CPU-only runtime and no Dawn: see the header.
           - os: ubuntu-24.04-arm
             package: aarch64-linux
             ext: tar.gz
             host: aarch64-unknown-linux-gnu
             runtime: cpu
-            tentative: true
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.tentative == true }}
     # Still read-only: actions: read lets SignPath's step have GitHub
@@ -247,7 +244,7 @@ jobs:
           ls "/c/Program Files"*"/Microsoft Visual Studio"/*/*/VC/Redist/MSVC/*/arm64/Microsoft.VC*.CRT \
             2>/dev/null || echo "no arm64 VC redistributable directory found"
 
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           # llvm-readobj, for the Windows binaries' imports below.
@@ -399,6 +396,29 @@ jobs:
             fi
           done
 
+      # Installed before any signing secret is unlocked, so a build
+      # script of its dependencies never runs beside the keychain.
+      # package.sh writes THIRD-PARTY-NOTICES with cargo-about, through
+      # scripts/notices.sh, which wants this version. It is built from
+      # source, pinned and locked, on every runner alike, and the binary
+      # kept in the cache under its version and the runner's platform.
+      # A tag's run reads only its own caches and master's, never a pull
+      # request's, and on master only CI's notices job fills one, on
+      # Linux: so the Linux leg normally finds it, and the other legs
+      # build it unless a package workflow has run on master for theirs.
+      - name: cargo-about from the cache
+        id: cargo-about
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-about
+            ~/.cargo/bin/cargo-about.exe
+          key: cargo-about-0.9.3-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-about
+        if: steps.cargo-about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --locked --version 0.9.3 --features cli
+
       # The Developer ID and the notary's API key, in a keychain of the
       # run's own that goes away with the runner. package.sh signs with
       # the first and notarizes with the second when the next step
@@ -490,27 +510,6 @@ jobs:
             exit 0
           fi
           echo "policy=release-signing" >> "$GITHUB_OUTPUT"
-
-      # package.sh writes THIRD-PARTY-NOTICES with cargo-about, through
-      # scripts/notices.sh, which wants this version. It is built from
-      # source, pinned and locked, on every runner alike, and the binary
-      # kept in the cache under its version and the runner's platform.
-      # A tag's run reads only its own caches and master's, never a pull
-      # request's, and on master only CI's notices job fills one, on
-      # Linux: so the Linux leg normally finds it, and the other legs
-      # build it unless a package workflow has run on master for theirs.
-      - name: cargo-about from the cache
-        id: cargo-about
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/bin/cargo-about
-            ~/.cargo/bin/cargo-about.exe
-          key: cargo-about-0.9.3-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install cargo-about
-        if: steps.cargo-about.outputs.cache-hit != 'true'
-        run: cargo install cargo-about --locked --version 0.9.3 --features cli
 
       - name: Package
         env:

@@ -50,15 +50,15 @@ in the name field to call it something you'll recognize; a name you
 type is kept.
 
 **Show mask** paints the mask red over the picture, stronger where it
-acts more. It turns on by itself while you are drawing a shape, and
-goes back to how you had it when you finish.
+acts more, and as strong as its **Opacity** lets it act. A mask with
+no edit yet shows its red: **Show mask** turns on when you choose it
+or give it a shape, and while you are drawing a shape.
 
-When you move a slider in the mask's own sections, **Show mask** turns
-off by itself, so you see the edit rather than the red. A shape's
-settings, such as **Feather** or a range, **Invert**, **Refine
-edge**, and the brush leave it showing, since those are about the
-shape. Turn it on again
-whenever you want to check the shape.
+The first move of a slider in the mask's own sections turns **Show
+mask** off, so you see the edit rather than the red; reset them and
+it turns back on. A shape's settings, such as **Feather** or a range,
+**Invert**, **Refine edge**, and the brush leave it as it is, since
+those are about the shape.
 
 **Invert** flips the whole mask: the adjustment then acts everywhere
 the shapes are not.
@@ -66,8 +66,9 @@ the shapes are not.
 **O** turns the chosen mask's **Show mask** on or off.
 
 Rest the pointer on a mask's row in the list and that mask is painted
-red too, so the one to fix is found among many; on the Retouch tab, a
-repair's row draws its outline.
+red too, so the one to fix is found among many; on a shape's row, that
+shape alone is, whether **Show mask** is on or off. On the Retouch
+tab, a repair's row draws its outline.
 
 **Refine edge** fits the whole mask's edge to the picture's, after
 its shapes are combined and inverted. At 0, the default, the mask is
@@ -101,6 +102,8 @@ its kind, such as "+ Radial".
 - The half-filled circle inverts that shape alone. It lights when on.
 - **×** deletes the shape. Deleting the last one leaves the mask empty, as **New mask** makes it.
 - Click a row to choose it and see its settings.
+- A warning sign on a row means a learned shape could not be made. Click
+  it to try again.
 
 ## Adding shapes
 
@@ -153,7 +156,7 @@ Click **Brush** and paint. While a brush is chosen, the button reads
 | Setting | Does |
 |---|---|
 | **Size** | the brush's radius, as a share of the picture's width; the scroll wheel changes it too, one step a click, and a touchpad scroll by as many steps as the same distance on a wheel |
-| **Feather** | how much of the radius fades |
+| **Feather** | how much of the radius fades; Shift and the scroll wheel change it too, the same way |
 | **Opacity** | the most one stroke lays down, however often it passes over a spot; lift and stroke again to build up |
 | **Add**, **Subtract**, **Erase** | add to the mask by the opacity, take from it by the opacity, or clear what the brush itself did, completely, under the brush |
 
@@ -165,11 +168,15 @@ shape** for a new brush puts this row on **Subtract** until the brush
 is put down.
 
 Press the **middle button** during a stroke to make it a straight
-line from where it began to where you let go.
+line from where it began to where you let go. Or click once, then
+Shift+click: the brush draws a line between the two, and each further
+Shift+click goes on from the last end. A Shift drag still moves the
+picture.
 
 With the brush in hand, **[** and **]** make it smaller or bigger,
-**Shift+[** and **Shift+]** take the feather down or up by 0.05, and
-**Ctrl+[** and **Ctrl+]** the opacity.
+**Shift+[** and **Shift+]** take the feather down or up by 0.05, as
+does Shift with a click of the wheel, and **Ctrl+[** and **Ctrl+]**
+the opacity.
 
 ### Subject and Background
 
@@ -325,6 +332,28 @@ frame even 41 is a small square on screen, a few screen pixels. Take
 a wider one on a noisy or textured color. The choice is kept between
 runs, not in the edit.
 
+### Depth
+
+A depth shape takes the part of the picture between its **Near** and
+**Far** distance, fading out over **Near fade** nearer than Near and
+**Far fade** farther than Far. A new one takes 0 to 30, with a Far
+fade of 10: the near part of the picture, where a subject usually is.
+
+The scale runs from 0, the nearest thing in the frame, to 100, the
+farthest; the sky is always 100. It is the frame's own: 50 is halfway
+through that frame's depth, not a distance, so the same numbers can
+take different things on two pictures. A Near of 0 takes in the
+nearest, and a Far of 100 everything out to the sky, whatever the
+fades. Dragging Near past Far pushes Far along, and the other way
+round.
+
+Depth uses a learned model, which reads one depth map for the whole
+frame; every Depth shape on the frame reads the same one. The map
+comes from the picture itself, not from any setting: the white
+balance, the tone, the profile, the Detail section, a crop, and a
+look leave it as it is. The lens correction, a turn, and a Fill on
+the frame make it again.
+
 ### What Luminance and Color read
 
 Both read the picture as developed, before any mask's own sliders,
@@ -378,12 +407,12 @@ before its own detail is applied.
 ### Grain in a mask
 
 The mask's **GRAIN** has one slider, **Amount**, in the same units
-as the Develop tab's [Grain](develop.md#grain) Amount. It adds to or
+as the Effects tab's [Grain](develop.md#grain) Amount. It adds to or
 takes from the picture's Amount under the mask: with the picture at
 40%, +40 grains at 80% inside the mask, and -100 takes all the grain
-away, so a face stays clean in a grainy frame. With the Develop tab's
+away, so a face stays clean in a grainy frame. With the Effects tab's
 Grain off or at 0%, +50 grains at 50% inside the mask alone. The
-grain's **Size** and kind are always the Develop tab's.
+grain's **Size** and kind are always the Effects tab's.
 
 It is the picture's one grain, only stronger or weaker: across a
 feathered edge it fades in and out, with no seam and no second
@@ -427,7 +456,7 @@ can tint them if you pull exposure well down.
 
 ## Models download on first use
 
-Subject, Background, Sky, Landscape, Object and People use learned models that greycard
+Subject, Background, Sky, Landscape, Object, People, and Depth use learned models that greycard
 downloads the first time you need one. A sheet names the model, its
 size, where it comes from and its license before anything downloads;
 choose **Download** or **Not now**.
@@ -442,6 +471,7 @@ first used.
 | Sky, Landscape | about 96 MB, plus the Object model for a finer edge on Sky |
 | Object | about 184 MB |
 | People | about 1.04 GB, plus the Subject model for Whole person's edge |
+| Depth | about 1.34 GB, plus 669 MB more on a Mac |
 
 Each is downloaded once. The first Subject or Background mask of a
 session takes a few seconds while the model loads; after that, masks

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ai::test_support::GIB;
+use crate::ai::test_support::{GIB, remove_patch};
 
 /// A fill whose model is to run is asked first whether to run now:
 /// told not, it is left for later with nothing made or kept, and
@@ -48,7 +48,7 @@ fn a_fill_told_not_now_is_left_for_later() {
         )
         .expect("made");
     assert_eq!(engine, Engine::Lama);
-    assert!(made.iter().all(|v| *v == 0.25));
+    assert!(made.iter().all(|v| f32::from(*v) == 0.25));
     assert!(ai.fill_kept(&patch, &region, &image));
     assert!(ai.fills_unmade_ids(&retouch, &image).is_empty());
     ai.fill_or_run(&patch, &region, &image, |_| panic!("kept"), &mut |_, _| {})
@@ -337,7 +337,7 @@ fn a_fill_the_card_cannot_hold_is_refused_and_asked_again() {
     ai.free_memory_by_test = Some(16 << 30);
     assert_eq!(ai.fills_unmade_ids(&retouch, &image), [4]);
     let (made, _) = ai.fill(&patch, &region, &image).expect("made");
-    assert!(made.iter().all(|v| *v == 0.25));
+    assert!(made.iter().all(|v| f32::from(*v) == 0.25));
     // Not known: made as before.
     let mut other = patch.clone();
     other.id = 5;
@@ -391,17 +391,6 @@ fn retouch_of(patch: &Patch) -> Retouch {
     Retouch {
         enabled: true,
         patches: vec![patch.clone()],
-    }
-}
-
-fn remove_patch(id: u64) -> Patch {
-    Patch {
-        id,
-        method: greycard_edit::retouch::Method::Fill,
-        points: vec![[0.5, 0.5]],
-        radius: 0.05,
-        remove: true,
-        ..Default::default()
     }
 }
 
@@ -790,6 +779,87 @@ fn a_large_fill_is_made_at_the_side_it_ran_at() {
         Err(NoFill::Card { .. })
     ));
     assert!(ai.ran_at_by_test.is_empty());
+}
+
+/// A removal whose window is past four times the remove's side is the
+/// remove's where the card holds it, at 1024; where it does not, LaMa's,
+/// as it was before the remove took such windows: short of it when
+/// asked, or a card whose whole is short of the remove's need. Nothing
+/// refused, nothing said short, and never stepped down to 512.
+#[test]
+fn a_removal_past_four_times_the_remove_s_side_falls_back_to_lama() {
+    let image = WorkingImage::new(6000, 4000);
+    let big = Patch {
+        points: vec![[0.5, 0.33]],
+        radius: 0.2,
+        ..remove_patch(57)
+    };
+    let region = big.region(image.width, image.height).unwrap();
+    let mut ai = cold_on(8 * GIB);
+    let (window, _) = ai.window_of(&big, &region, &image);
+    assert!(window.width.max(window.height) > 4096, "{window:?}");
+    ai.fill(&big, &region, &image).expect("made at 1024");
+    assert_eq!(ai.ran_at_by_test, [(big.name(), 1024)]);
+    assert_eq!(ai.rooms_by_test.len(), 1, "the remove's, held to the card");
+    for (name, card) in [("short now", None), ("a 6 GiB card", Some(6 * GIB))] {
+        let mut ai = cold_on(65 * GIB / 10);
+        if card.is_some() {
+            ai.card_by_test = Some(card);
+        }
+        let got = ai.fill(&big, &region, &image);
+        assert!(got.is_ok(), "{name}: {got:?}");
+        assert!(ai.refused.is_empty() && !ai.take_fill_short(), "{name}");
+        assert!(
+            ai.short_figures.is_none() && !ai.asks_again_at_512(&big),
+            "{name}"
+        );
+        assert!(ai.removal_made_by_lama(&big, &region, &image), "{name}");
+        assert!(ai.why_unmade(&big, &region, &image).is_none(), "{name}");
+        // Made by LaMa, not asked of the card again.
+        ai.fill(&big, &region, &image).expect("kept");
+        assert!(
+            ai.rooms_by_test.is_empty(),
+            "{name}: LaMa's, nothing kept on the card"
+        );
+    }
+}
+
+/// In an export, a removal past four times the remove's side the card
+/// is short of when asked is LaMa's, and spends none of the export's
+/// patience: a removal after it in the same export, short too, still
+/// waits its full tries rather than being met at once.
+#[test]
+fn a_past_four_short_in_an_export_spends_none_of_its_patience() {
+    let image = WorkingImage::new(6000, 4000);
+    let big = Patch {
+        points: vec![[0.5, 0.33]],
+        radius: 0.2,
+        ..remove_patch(58)
+    };
+    let small = remove_patch(59);
+    let (big_region, small_region) = (
+        big.region(image.width, image.height).unwrap(),
+        small.region(image.width, image.height).unwrap(),
+    );
+    let mut ai = cold_on(65 * GIB / 10);
+    ai.set_patience(Some(Patience {
+        tries: 5,
+        wait: std::time::Duration::ZERO,
+        canceled: Arc::new(|| false),
+    }));
+    let (window, _) = ai.window_of(&small, &small_region, &image);
+    assert_eq!(
+        greycard_ai::remove::run_size(window.width, window.height),
+        Some(1024),
+        "{window:?}"
+    );
+    ai.fill(&big, &big_region, &image).expect("LaMa's");
+    assert!(!ai.hit_short(), "the export's short is not met");
+    assert!(!ai.short_was_ours());
+    let before = waits_by_test();
+    assert!(ai.fill(&small, &small_region, &image).is_err());
+    assert_eq!(waits_by_test() - before, 4, "its full tries");
+    assert!(ai.hit_short());
 }
 
 /// A removal short of the card after its own give-back has the
@@ -2059,4 +2129,21 @@ fn a_removal_too_large_for_the_card_is_refused_from_its_window() {
     unread.card_by_test = Some(Some(8 * GIB));
     unread.offer_by_test = Some(offer);
     assert_eq!(unread.too_large_for_card(&big, window), None);
+}
+
+/// The store followed to another folder drops the models' sessions, so
+/// none holds the old folder's files; the same folder keeps them.
+#[test]
+fn sessions_go_when_the_store_followed_moves() {
+    let _choice = greycard_ai::store::choose_user_folder_for_test(None);
+    let mut ai = Ai::new();
+    ai.depth_test_loaded = true;
+    ai.follow_user_store();
+    assert!(ai.depth_test_loaded, "nothing chosen since");
+    greycard_ai::store::choose_user_folder(None);
+    ai.follow_user_store();
+    assert!(ai.depth_test_loaded, "the same folder");
+    greycard_ai::store::choose_user_folder(Some(std::path::PathBuf::from("/nowhere/models")));
+    ai.follow_user_store();
+    assert!(!ai.depth_test_loaded);
 }

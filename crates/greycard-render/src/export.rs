@@ -918,6 +918,12 @@ pub struct Rendered {
     pub width: u32,
     pub height: u32,
     pub pixels: Pixels,
+    /// The pixels of each row the picture covers, first and one past
+    /// the last, where a crop past the picture's edge
+    /// (`Geometry::past_edge`) leaves the rest empty and black; none
+    /// when the picture covers every pixel. The border's Match takes
+    /// its mean from these alone, and leaves none behind it.
+    pub picture: Option<Vec<(u32, u32)>>,
 }
 
 impl Rendered {
@@ -1051,36 +1057,68 @@ pub fn render_framed(
             )
         };
     }
-    let (pixels, (width, height)) = match settings.format {
+    let (pixels, (width, height), picture) = match settings.format {
         Format::Tiff if grey => {
-            let (p, size) = finished!(|px, _, _| [grey_sample::<u16>(px, &space)]);
-            (Pixels::Sixteen(p), size)
+            let (p, size, picture) = finished!(|px, _, _| [grey_sample::<u16>(px, &space)]);
+            (Pixels::Sixteen(p), size, picture)
         }
         _ if grey => {
-            let (p, size) = finished!(|px, x, y| [eight(space.recode(0, luma(px)), x, y, 0)]);
-            (Pixels::Eight(p), size)
+            let (p, size, picture) =
+                finished!(|px, x, y| [eight(space.recode(0, luma(px)), x, y, 0)]);
+            (Pixels::Eight(p), size, picture)
         }
         Format::Tiff => {
-            let (p, size) =
+            let (p, size, picture) =
                 finished!(|px: [f32; 3], _, _| [0, 1, 2]
                     .map(|k| (space.recode(k, px[k]) * 65535.0).round() as u16));
-            (Pixels::Sixteen(p), size)
+            (Pixels::Sixteen(p), size, picture)
         }
         Format::Jpeg | Format::Png | Format::Tiff8 | Format::WebP => {
-            let (p, size) = finished!(|px: [f32; 3], x, y| [0, 1, 2].map(|k| eight(
+            let (p, size, picture) = finished!(|px: [f32; 3], x, y| [0, 1, 2].map(|k| eight(
                 space.recode(k, px[k]),
                 x,
                 y,
                 k
             )));
-            (Pixels::Eight(p), size)
+            (Pixels::Eight(p), size, picture)
         }
     };
     Rendered {
         width,
         height,
         pixels,
+        picture,
     }
+}
+
+/// A frame's rows of picture: in each, the first pixel and one past
+/// the last ([`Rendered::picture`]).
+type PictureRows = Vec<(u32, u32)>;
+
+/// The pixels of each row of a `width` by `height` frame whose
+/// centers are on the picture, first and one past the last, where
+/// `on_picture` says which are. The picture is convex in the frame (a
+/// rectangle through a perspective), so a row's are one run.
+fn picture_rows(
+    width: usize,
+    height: usize,
+    on_picture: impl Fn(usize, usize) -> bool + Sync,
+) -> PictureRows {
+    use rayon::prelude::*;
+    (0..height)
+        .into_par_iter()
+        .map(|y| {
+            let first = (0..width).find(|&x| on_picture(x, y));
+            let Some(first) = first else {
+                return (0, 0);
+            };
+            let last = (first..width)
+                .rev()
+                .find(|&x| on_picture(x, y))
+                .unwrap_or(first);
+            (first as u32, last as u32 + 1)
+        })
+        .collect()
 }
 
 /// [`render_framed`]'s picture, each output pixel, three channels under
@@ -1102,7 +1140,7 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
     white: Option<&greycard_edit::WhiteShift>,
     detail: Option<(&crate::detail::BandImages, &crate::detail::DetailMeta)>,
     encode: impl Fn([f32; 3], usize, usize) -> [T; N] + Sync,
-) -> (Vec<T>, (u32, u32)) {
+) -> (Vec<T>, (u32, u32), Option<PictureRows>) {
     let settings = settings.for_edit(edit);
     let settings = &*settings;
     // The picture from before the Detail section, when it came with
@@ -1236,7 +1274,8 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
     // or at its Size and kind for the masks alone where only a mask's
     // share lays it on; the finish scales it by the masks' shares at
     // each pixel (`finish::grain_share`).
-    let grain = finish::grain_drawn(&edit.grain, &locals).map(|(g, _)| g);
+    let grain =
+        finish::grain_drawn(&finish::picture_grain(edit, global.source), &locals).map(|(g, _)| g);
     let frame_at = |x: usize, y: usize| {
         let noise = grain.map(|g| g.at((x as f32 + 0.5) / iw, (y as f32 + 0.5) / ih, iw / ih));
         (stops(x, y), noise)
@@ -1250,9 +1289,11 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
     // it is none in the viewport (`LookLut::look_under`).
     // A table of ours is not laid over a camera profile's own curve
     // (`look::over_profile_curve`), as the viewport does not lay it.
+    // A film's print takes the look's place, as it takes the curve's.
     let look = edit
         .look_lut
         .look_under(loader, edit.display_curve)
+        .filter(|_| !global.source.is_film())
         .filter(|l| !l.is_off())
         .filter(|l| global.profile_curve().is_none() || greycard_edit::look::over_profile_curve(l));
     // The plane is only read where a shift asks for it; the pixel's
@@ -1265,6 +1306,68 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
         .filter(|_| reads_guide(edit))
         .map(|g| (g, sw));
     let detail = detail.map(|(d, meta)| (detail_fitted.as_ref().unwrap_or(d), meta));
+    // Where a crop past the picture's edge leaves the frame empty. The
+    // picture ran on as its edge there until now
+    // (`geometry::sample_of`); here, after everything that reads a
+    // pixel's neighbors, each pixel keeps the share of it the picture
+    // covers (`geometry::covered`), by the very map the masks are
+    // placed with, so the edge is where they have it at any size and
+    // smooth along its length. A pixel the picture misses whole is
+    // written black, exactly, whatever the file's curve and with no
+    // dither; one it covers whole is as it was.
+    //
+    // The frame's corners on the source is the whole frame on it: the
+    // picture is convex in the frame. Else the rows of pixels whose
+    // centers are on it tell which pixels need counting: one whose
+    // eight neighbors' centers are on it with its own is covered
+    // whole, convex again.
+    let on_source = |x: f32, y: f32| {
+        let r = (frame.origin.0 + x * scale, frame.origin.1 + y * scale);
+        let s = edit.geometry.to_source(r, sw, sh);
+        s.0 >= 0.0 && s.1 >= 0.0 && s.0 < sw && s.1 < sh
+    };
+    let spans = (edit.geometry.past_edge
+        && ![(0.0, 0.0), (iw, 0.0), (0.0, ih), (iw, ih)]
+            .iter()
+            .all(|&(x, y)| on_source(x, y)))
+    .then(|| {
+        picture_rows(image.width, image.height, |x, y| {
+            on_source(x as f32 + 0.5, y as f32 + 0.5)
+        })
+    });
+    let share = |x: usize, y: usize| {
+        let Some(rows) = &spans else {
+            return 1.0;
+        };
+        let within = x > 0
+            && y > 0
+            && y + 1 < image.height
+            && (y - 1..=y + 1).all(|r| (x as u32) > rows[r].0 && (x as u32) + 1 < rows[r].1);
+        if within {
+            return 1.0;
+        }
+        let at = (
+            frame.origin.0 + (x as f32 + 0.5) * scale,
+            frame.origin.1 + (y as f32 + 0.5) * scale,
+        );
+        crate::geometry::covered(&edit.geometry, (sw, sh), at, scale)
+    };
+    let encode = |px: [f32; 3], x: usize, y: usize| {
+        let k = share(x, y);
+        if k <= 0.0 {
+            [T::default(); N]
+        } else if k >= 1.0 {
+            encode(px, x, y)
+        } else {
+            // Mixed with the black in light, as everything else in the
+            // pipeline mixes, not in the curve's values.
+            encode(
+                px.map(|v| crate::finish::encode(crate::finish::decode(v) * k)),
+                x,
+                y,
+            )
+        }
+    };
     let pixels = finish::finish_encoded(
         image,
         reach,
@@ -1279,7 +1382,13 @@ fn finish_framed<T: Copy + Default + Send, const N: usize>(
         &m,
         encode,
     );
-    (pixels, (image.width as u32, image.height as u32))
+    // The rows the picture's own are in, for a mean taken of it alone
+    // (the border's Match); none when every pixel's center is on it.
+    let picture = spans.filter(|rows| {
+        rows.iter()
+            .any(|&(a, b)| a != 0 || b as usize != image.width)
+    });
+    (pixels, (image.width as u32, image.height as u32), picture)
 }
 
 /// What the finish is handed for a frame, before any pixel goes
@@ -1373,14 +1482,17 @@ pub fn border(rendered: &mut Rendered, settings: &Settings) {
     };
     let (w, h) = (rendered.width, rendered.height);
     let space = settings.file_space();
+    // The band is no part of the picture's rows, so they end here.
+    let picture = rendered.picture.take();
+    let picture = picture.as_deref();
     let (width, height) = match &mut rendered.pixels {
         Pixels::Eight(p) => {
-            let (out, ow, oh) = border.apply_in(p, w, h, |k, l| space.recode(k, l));
+            let (out, ow, oh) = border.apply_in(p, w, h, picture, |k, l| space.recode(k, l));
             *p = out;
             (ow, oh)
         }
         Pixels::Sixteen(p) => {
-            let (out, ow, oh) = border.apply_in(p, w, h, |k, l| space.recode(k, l));
+            let (out, ow, oh) = border.apply_in(p, w, h, picture, |k, l| space.recode(k, l));
             *p = out;
             (ow, oh)
         }
@@ -1545,14 +1657,18 @@ pub struct Origin {
     pub source_name: Option<String>,
     /// The edit, as the sidecar writes it.
     pub edit: Option<String>,
-    /// The frame's title, caption, location, stars, and label
+    /// The frame's title, caption, keywords, location, stars, and label
     /// ([`said_of`]), each over the settings' [`Settings::rights`]
     /// where it is said.
     pub said: Rights,
+    /// The 35 mm equivalent focal length (`FocalLengthIn35mmFormat`),
+    /// in millimeters, when the source file carries one.
+    pub focal_length_35mm: Option<u16>,
 }
 
 /// What a frame's meta says for its exports: its title, its caption,
-/// and its location, as [`Rights::with_frame`] reads them, and its
+/// and its location, as [`Rights::with_frame`] reads them, its
+/// keywords ([`Rights::with_keywords`]), and its
 /// stars and its label's name as the sidecar's XMP writes them
 /// ([`Rights::with_marks`]). A reject is not said, nor written as the
 /// sidecar's `-1`: as with Lightroom, a flag stays with the catalog.
@@ -1568,6 +1684,7 @@ pub fn said_of(meta: &greycard_edit::Meta) -> Rights {
             &meta.caption,
             [&meta.sublocation, &meta.city, &meta.state, &meta.country],
         )
+        .with_keywords(meta.keywords.iter().map(String::as_str))
         .with_marks(meta.rating, label)
 }
 
@@ -1650,7 +1767,26 @@ pub fn write(
     source: Option<&RawMetadata>,
     origin: &Origin,
 ) -> Result<()> {
-    use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
+    write_seen(rendered, settings, path, source, origin, |_| {})
+}
+
+/// [`write`], `seen` given the file's bytes as they go to the disk:
+/// what an export's record knows the file by, with no second pass over
+/// it and no moment between the write and a read-back for another
+/// program to put its own in. Every format is encoded whole in memory
+/// before it is written, so `seen` has the whole file at once.
+pub fn write_seen(
+    rendered: &Rendered,
+    settings: &Settings,
+    path: &Path,
+    source: Option<&RawMetadata>,
+    origin: &Origin,
+    seen: impl FnOnce(&[u8]),
+) -> Result<()> {
+    use image::codecs::{
+        jpeg::{JpegEncoder, PixelDensity},
+        png::PngEncoder,
+    };
     use image::{ExtendedColorType, ImageEncoder};
     // A grey space's picture is one channel and a color space's three;
     // anything else was not rendered for these settings.
@@ -1701,6 +1837,7 @@ pub fn write(
         output: Some(&output),
         edit,
         rights: &rights,
+        focal_length_35mm: origin.focal_length_35mm,
     });
     // With no source's tags to carry, the user's rights and words alone,
     // when said; under Metadata None nothing, theirs included.
@@ -1725,6 +1862,7 @@ pub fn write(
     match (&rendered.pixels, settings.format) {
         (Pixels::Eight(p), Format::Jpeg) => {
             let mut enc = JpegEncoder::new_with_quality(&mut bytes, settings.quality.clamp(1, 100));
+            enc.set_pixel_density(PixelDensity::dpi(exif::EXPORT_PPI));
             if let Some(icc) = icc {
                 enc.set_icc_profile(icc).context("a profile in a JPEG")?;
             }
@@ -1742,6 +1880,7 @@ pub fn write(
                 enc.set_exif_metadata(exif).context("EXIF in a PNG")?;
             }
             enc.write_image(p, w, h, eight)?;
+            bytes = exif::with_png_resolution(bytes);
         }
         (Pixels::Sixteen(p), Format::Tiff) => {
             let mut cursor = std::io::Cursor::new(&mut bytes);
@@ -1792,6 +1931,7 @@ pub fn write(
         bytes = exif::with_packet(bytes, |limit| packet(limit).unwrap_or_default());
     }
     std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    seen(&bytes);
     Ok(())
 }
 
@@ -1800,7 +1940,7 @@ pub fn write(
 pub const WEBP_MAX_SIDE: u32 = 16383;
 
 /// The `Software` tag on what the editor writes.
-const SOFTWARE: &str = concat!("greycard ", env!("CARGO_PKG_VERSION"));
+pub const SOFTWARE: &str = concat!("greycard ", env!("CARGO_PKG_VERSION"));
 
 #[cfg(test)]
 mod tests {
@@ -3615,6 +3755,8 @@ mod tests {
                 "Bryggen",
                 "Vestland",
                 "Norge",
+                "harbor",
+                "subject",
                 "Rating",
                 "Purple",
             ] {
@@ -3644,6 +3786,141 @@ mod tests {
         crate::testing::remove_dir_retry(&dir);
     }
 
+    /// A sidecar's position over the camera's in every format that
+    /// carries EXIF, with a source and with none; and under Metadata
+    /// None neither, the camera's nor the sidecar's.
+    #[test]
+    fn a_sidecar_position_is_carried_over_the_cameras_and_stripped_with_the_rest() {
+        use ::rawler::exif::ExifGPS;
+        use ::rawler::formats::tiff::Rational;
+        let (w, h) = (24usize, 16usize);
+        let image = WorkingImage {
+            width: w,
+            height: h,
+            data: vec![0.2; w * h * 3],
+        };
+        let mut metadata = RawMetadata {
+            exif: Default::default(),
+            model: "EOS R6m2".into(),
+            make: "Canon".into(),
+            lens: None,
+            unique_image_id: None,
+            rating: None,
+        };
+        let whole = |d: u32| {
+            [
+                Rational::new(d, 1),
+                Rational::new(0, 1),
+                Rational::new(0, 1),
+            ]
+        };
+        metadata.exif.gps = Some(ExifGPS {
+            gps_latitude_ref: Some("N".into()),
+            gps_latitude: Some(whole(10)),
+            gps_longitude_ref: Some("E".into()),
+            gps_longitude: Some(whole(20)),
+            ..Default::default()
+        });
+        let edit = greycard_edit::Edit::default();
+        let dir = scratch("sidecar-position");
+        let origin = Origin {
+            said: Rights::default().with_position(greycard_core::exif::Position::new(
+                -41.2865,
+                174.7762,
+                Some(17.5),
+            )),
+            ..Origin::default()
+        };
+        let number = |r: Rational| f64::from(r.n) / f64::from(r.d);
+        let degrees = |c: [Rational; 3]| number(c[0]) + number(c[1]) / 60.0 + number(c[2]) / 3600.0;
+        for format in [
+            Format::Jpeg,
+            Format::Png,
+            Format::Tiff,
+            Format::Tiff8,
+            Format::WebP,
+        ] {
+            for policy in Metadata::ALL {
+                let settings = Settings {
+                    format,
+                    metadata: policy,
+                    ..Settings::default()
+                };
+                let rendered = render(
+                    &image,
+                    &edit,
+                    &greycard_edit::NoStores,
+                    (w as u32, h as u32),
+                    &settings,
+                    &Default::default(),
+                    1.0,
+                    None,
+                    finish::Source::SCENE,
+                    None,
+                    None,
+                );
+                for (i, source) in [Some(&metadata), None].into_iter().enumerate() {
+                    let what = format!("{} {} source {}", format.name(), policy.name(), i == 0);
+                    let path = dir.join(format!("p-{}-{i}.{}", policy.name(), format.extension()));
+                    write(&rendered, &settings, &path, source, &origin).unwrap();
+                    let gps = greycard_core::picture::decode_picture_path(&path)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"))
+                        .metadata
+                        .exif
+                        .gps;
+                    if policy == Metadata::None {
+                        assert_eq!(gps, None, "{what}");
+                        continue;
+                    }
+                    let gps = gps.unwrap_or_else(|| panic!("{what}: no GPS"));
+                    assert_eq!(gps.gps_latitude_ref.as_deref(), Some("S"), "{what}");
+                    assert_eq!(gps.gps_longitude_ref.as_deref(), Some("E"), "{what}");
+                    let lat = degrees(gps.gps_latitude.unwrap());
+                    let lon = degrees(gps.gps_longitude.unwrap());
+                    assert!((lat - 41.2865).abs() < 1e-6, "{what}: {lat}");
+                    assert!((lon - 174.7762).abs() < 1e-6, "{what}: {lon}");
+                    assert_eq!(gps.gps_altitude.map(number), Some(17.5), "{what}");
+                    assert_eq!(gps.gps_altitude_ref, Some(0), "{what}");
+                }
+            }
+        }
+        // With no sidecar position the camera's stands, as before.
+        let settings = Settings {
+            format: Format::Jpeg,
+            ..Settings::default()
+        };
+        let rendered = render(
+            &image,
+            &edit,
+            &greycard_edit::NoStores,
+            (w as u32, h as u32),
+            &settings,
+            &Default::default(),
+            1.0,
+            None,
+            finish::Source::SCENE,
+            None,
+            None,
+        );
+        let path = dir.join("camera.jpg");
+        write(
+            &rendered,
+            &settings,
+            &path,
+            Some(&metadata),
+            &Origin::default(),
+        )
+        .unwrap();
+        let gps = greycard_core::picture::decode_picture_path(&path)
+            .unwrap()
+            .metadata
+            .exif
+            .gps
+            .expect("the camera's GPS");
+        assert_eq!(gps.gps_latitude.map(degrees), Some(10.0));
+        crate::testing::remove_dir_retry(&dir);
+    }
+
     /// A frame's words as hard as they come: XML's specials, quotes,
     /// non-Latin text, and a long caption of several lines.
     fn framed() -> Rights {
@@ -3656,7 +3933,97 @@ mod tests {
                 ),
                 ["Bryggen & quay", "Bergen", "Vestland", "Norge \"NO\""],
             )
+            .with_keywords(["harbor & <quay>", "港の夕暮れ"])
             .with_marks(4, "Purple")
+    }
+
+    /// A JPEG of a frame with keywords carries them as `dc:subject`'s
+    /// bag in the packet read back, and as `XPKeywords`; one with none
+    /// carries no subject at all.
+    #[test]
+    fn a_jpeg_carries_the_frames_keywords() {
+        let (w, h) = (24usize, 16usize);
+        let image = WorkingImage {
+            width: w,
+            height: h,
+            data: vec![0.2; w * h * 3],
+        };
+        let metadata = RawMetadata {
+            exif: Default::default(),
+            model: "EOS R6m2".into(),
+            make: "Canon".into(),
+            lens: None,
+            unique_image_id: None,
+            rating: None,
+        };
+        let edit = greycard_edit::Edit::default();
+        let dir = scratch("frame-keywords");
+        let settings = Settings {
+            format: Format::Jpeg,
+            ..Settings::default()
+        };
+        let rendered = render(
+            &image,
+            &edit,
+            &greycard_edit::NoStores,
+            (w as u32, h as u32),
+            &settings,
+            &Default::default(),
+            1.0,
+            None,
+            finish::Source::SCENE,
+            None,
+            None,
+        );
+        let meta = |words: &[&str]| {
+            let mut meta = greycard_edit::Meta::default();
+            meta.set_keywords(words.iter().map(|w| w.to_string()).collect());
+            said_of(&meta)
+        };
+        let packet_of = |said: Rights, name: &str| {
+            let path = dir.join(name);
+            let origin = Origin {
+                said,
+                ..Default::default()
+            };
+            write(&rendered, &settings, &path, Some(&metadata), &origin).unwrap();
+            let mut decoder = image::ImageReader::open(&path)
+                .unwrap()
+                .into_decoder()
+                .unwrap();
+            let xmp = image::ImageDecoder::xmp_metadata(&mut decoder)
+                .unwrap()
+                .expect("a packet");
+            let exif = image::ImageDecoder::exif_metadata(&mut decoder)
+                .unwrap()
+                .expect("an EXIF");
+            (String::from_utf8(xmp).unwrap(), exif)
+        };
+        let (packet, exif) = packet_of(
+            meta(&["Harbor & <quay>", "港の夕暮れ", "harbor & <QUAY>"]),
+            "k.jpg",
+        );
+        let subject = packet
+            .split_once("<dc:subject>")
+            .and_then(|(_, rest)| rest.split_once("</dc:subject>"))
+            .map(|(s, _)| s)
+            .unwrap_or_else(|| panic!("no subject: {packet}"));
+        let items: Vec<&str> = subject
+            .split("<rdf:li>")
+            .skip(1)
+            .map(|li| li.split_once("</rdf:li>").unwrap().0)
+            .collect();
+        assert!(subject.contains("<rdf:Bag>"), "{packet}");
+        assert_eq!(items, ["Harbor &amp; &lt;quay&gt;", "港の夕暮れ"]);
+        let xp: Vec<u8> = "Harbor & <quay>;港の夕暮れ\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(exif.windows(xp.len()).any(|w| w == xp), "XPKeywords");
+
+        let (packet, _) = packet_of(meta(&[]), "none.jpg");
+        assert!(!packet.contains("subject"), "{packet}");
+        crate::testing::remove_dir_retry(&dir);
     }
 
     /// A frame's stars and label as its meta holds them: the stars 1 to
@@ -3722,6 +4089,7 @@ mod tests {
             source_name: Some("IMG_0001.CR3".into()),
             edit: Some(edit.to_json()),
             said: said.clone(),
+            ..Default::default()
         };
         let escaped = caption
             .replace('&', "&amp;")
@@ -3761,6 +4129,7 @@ mod tests {
                 &format!(
                     "<dc:description>\n    <rdf:Alt>\n     <rdf:li xml:lang=\"x-default\">{escaped}</rdf:li>"
                 ),
+                "<dc:subject>\n    <rdf:Bag>\n     <rdf:li>harbor &amp; &lt;quay&gt;</rdf:li>\n     <rdf:li>港の夕暮れ</rdf:li>\n    </rdf:Bag>",
                 "<photoshop:City>Bergen</photoshop:City>",
                 "<photoshop:State>Vestland</photoshop:State>",
                 "<photoshop:Country>Norge \"NO\"</photoshop:Country>",
@@ -3806,6 +4175,59 @@ mod tests {
         none_carries_no_rights(Format::WebP);
     }
 
+    /// What `write_seen` is given is the file on the disk, byte for byte,
+    /// in every format, with its metadata in.
+    #[test]
+    fn what_is_seen_is_the_file_written() {
+        let (w, h) = (9u32, 5u32);
+        let eight: Vec<u8> = (0..w * h * 3).map(|i| (i * 7) as u8).collect();
+        let sixteen: Vec<u16> = (0..w * h * 3).map(|i| (i * 1_009) as u16).collect();
+        let metadata = RawMetadata {
+            exif: Default::default(),
+            model: "EOS R6m2".into(),
+            make: "Canon".into(),
+            lens: None,
+            unique_image_id: None,
+            rating: None,
+        };
+        let dir = scratch("seen");
+        for format in [
+            Format::Jpeg,
+            Format::Png,
+            Format::Tiff,
+            Format::Tiff8,
+            Format::WebP,
+        ] {
+            let pixels = match format {
+                Format::Tiff => Pixels::Sixteen(sixteen.clone()),
+                _ => Pixels::Eight(eight.clone()),
+            };
+            let rendered = Rendered {
+                width: w,
+                height: h,
+                pixels,
+                picture: None,
+            };
+            let settings = Settings {
+                format,
+                ..Settings::default()
+            };
+            let path = dir.join(format!("seen.{}", format.extension()));
+            let mut seen = Vec::new();
+            write_seen(
+                &rendered,
+                &settings,
+                &path,
+                Some(&metadata),
+                &Origin::default(),
+                |b| seen = b.to_vec(),
+            )
+            .unwrap();
+            assert!(!seen.is_empty(), "{}", format.name());
+            assert!(std::fs::read(&path).unwrap() == seen, "{}", format.name());
+        }
+    }
+
     /// A WebP is lossless: every 8-bit value comes back as written,
     /// beside the space's profile, the camera's EXIF, and the export's
     /// XMP, whatever the space.
@@ -3819,6 +4241,7 @@ mod tests {
             width: w,
             height: h,
             pixels: Pixels::Eight(pixels.clone()),
+            picture: None,
         };
         let metadata = RawMetadata {
             exif: Default::default(),
@@ -3861,6 +4284,46 @@ mod tests {
             assert_eq!(back.dimensions(), (w, h));
             assert!(back.into_raw() == pixels, "{}", space.name());
         }
+
+        // `FocalLengthIn35mmFormat` from `Origin` rides into the exported JPEG.
+        let jpeg_path = dir.join("focal35.jpg");
+        let focal_origin = Origin {
+            focal_length_35mm: Some(70),
+            ..origin.clone()
+        };
+        let jpeg_settings = Settings {
+            format: Format::Jpeg,
+            ..Settings::default()
+        };
+        write(
+            &rendered,
+            &jpeg_settings,
+            &jpeg_path,
+            Some(&metadata),
+            &focal_origin,
+        )
+        .unwrap();
+        let mut decoder = image::ImageReader::open(&jpeg_path)
+            .unwrap()
+            .into_decoder()
+            .unwrap();
+        let exif = image::ImageDecoder::exif_metadata(&mut decoder)
+            .unwrap()
+            .expect("EXIF");
+        use ::rawler::formats::tiff::reader::TiffReader;
+        let tiff =
+            ::rawler::formats::tiff::GenericTiffReader::new_with_buffer(&exif, 0, 0, None).unwrap();
+        let exif_ifd = tiff
+            .root_ifd()
+            .get_sub_ifd(::rawler::tags::TiffCommonTag::ExifIFDPointer)
+            .unwrap();
+        assert_eq!(
+            exif_ifd
+                .get_entry(::rawler::tags::ExifTag::FocalLengthIn35mmFormat)
+                .unwrap()
+                .force_u16(0),
+            70
+        );
         // Without a source, nothing but the profile; without the
         // profile, nothing at all.
         let bare = Settings {
@@ -3902,6 +4365,7 @@ mod tests {
             width: w,
             height: h,
             pixels: Pixels::Eight(vec![128; (w * h * 3) as usize]),
+            picture: None,
         };
         for (w, h) in [(WEBP_MAX_SIDE + 1, 1), (1, WEBP_MAX_SIDE + 1)] {
             let path = dir.join(format!("{w}x{h}.webp"));
@@ -4272,6 +4736,47 @@ mod tests {
         );
         crate::testing::remove_dir_retry(&dir);
     }
+
+    #[test]
+    fn overwrite_if_changed_skips_unchanged_and_replaces_changed_or_missing() {
+        let dir = scratch("overwrite-if-changed");
+        let asked = dir.join("frame.jpg");
+        assert_eq!(
+            OnExists::from_name("overwrite if changed"),
+            Some(OnExists::OverwriteIfChanged)
+        );
+        assert_eq!(
+            OnExists::from_name("overwrite-if-changed"),
+            Some(OnExists::OverwriteIfChanged)
+        );
+        assert_eq!(
+            OnExists::ALL,
+            [
+                OnExists::Increment,
+                OnExists::Overwrite,
+                OnExists::OverwriteIfChanged,
+                OnExists::Skip,
+            ]
+        );
+        assert_eq!(
+            OnExists::OverwriteIfChanged.resolve_for(&asked, true),
+            Resolved::Free(asked.clone())
+        );
+        assert_eq!(
+            OnExists::OverwriteIfChanged.resolve_for(&asked, false),
+            Resolved::Free(asked.clone())
+        );
+        touch(&asked);
+        assert_eq!(
+            OnExists::OverwriteIfChanged.resolve_for(&asked, true),
+            Resolved::Skipped(asked.clone())
+        );
+        assert_eq!(
+            OnExists::OverwriteIfChanged.resolve_for(&asked, false),
+            Resolved::Replaced(asked.clone())
+        );
+        crate::testing::remove_dir_retry(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -4285,7 +4790,11 @@ mod grey_tests;
 #[cfg(test)]
 mod output_sharpen_tests;
 #[cfg(test)]
+mod past_edge_tests;
+#[cfg(test)]
 mod prophoto_tests;
+#[cfg(test)]
+mod resolution_tests;
 #[cfg(test)]
 mod tiff8_tests;
 #[cfg(test)]

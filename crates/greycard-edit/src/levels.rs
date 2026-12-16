@@ -20,7 +20,7 @@
 //!   a field these levels can carry; it must skip past [`KNOWN`], so a
 //!   file at one of these levels is never taken for a state's schema.
 
-use crate::{Edit, VERSION};
+use crate::{Edit, Sidecar, VERSION};
 
 /// A level: its number, the field it is for, and whether an edit holds
 /// that field away from what an earlier build reads it as.
@@ -91,10 +91,88 @@ pub const LEVELS: &[Level] = &[
         name: "own_render",
         holds: |e| e.own_render.is_some(),
     },
+    // 2026-12-03: a crop let past the picture's edge. A build at 17
+    // reads the crop as held on the picture, shows the largest that
+    // fits where it does not, and would drop the switch.
+    Level {
+        level: 18,
+        name: "geometry.past_edge",
+        holds: |e| e.geometry.past_edge,
+    },
+    // 2026-12-11: the effects (Bloom, Halation, Diffusion) with an
+    // Amount over zero, on or off. A build at 18 draws the frame without
+    // them and would drop them. With every Amount at zero they hold no
+    // level, though they are written: what a build at 18 drops of them
+    // shows nowhere.
+    Level {
+        level: 19,
+        name: "effects",
+        holds: |e| e.effects.has_amount(),
+    },
+    // 2026-12-12: the lens blur away from its default with an Amount
+    // over zero, on or off. A build at 19 draws the frame without it
+    // and would drop it. At no Amount it holds no level, though it is
+    // written: what a build at 19 drops of it shows nowhere.
+    Level {
+        level: 20,
+        name: "lens_blur",
+        holds: |e| !e.lens_blur.is_default() && e.lens_blur.has_amount(),
+    },
+    // 2026-12-13: the film simulation away from its default, on or off.
+    // A build at 20 draws the frame without it and would drop it, the
+    // recorded stocks and exposure base with it, which a later switch-on
+    // would then match again under that build's defaults.
+    Level {
+        level: 21,
+        name: "film",
+        holds: |e| !e.film.is_default(),
+    },
+    // 2026-12-13: the hot pixel repair off or aggressive. A build at 21
+    // runs the normal repair, which is another picture on a frame with
+    // defects, and would drop the choice.
+    Level {
+        level: 22,
+        name: "hot_pixels",
+        holds: |e| !e.hot_pixels.is_normal(),
+    },
 ];
 
-/// The highest level this build reads and writes under: the table's
-/// last, or [`VERSION`] when it is empty.
+/// A level a field outside every state holds: the meta, a line's
+/// records, anything else a sidecar writes beside its states. The same
+/// numbers as [`LEVELS`]: a field added from now on takes the next one,
+/// in either table. Every such field is in the file census
+/// (`sidecar/census.rs`), which gives it this level or says why an
+/// older build may drop it.
+pub struct FileLevel {
+    pub level: u32,
+    pub name: &'static str,
+    pub holds: fn(&Sidecar) -> bool,
+}
+
+/// Every file level, in order.
+pub const FILE_LEVELS: &[FileLevel] = &[
+    // 0.14.0: the location's four words (`Meta::sublocation`, `city`,
+    // `state`, `country`) and the times they were set at. A build at 10
+    // (0.13) reads the meta without them and drops them on its next
+    // save. They landed before the first level (11), so every build
+    // that knows 11 knows them, and they share it.
+    FileLevel {
+        level: 11,
+        name: "meta location",
+        holds: |s| {
+            let (m, t) = (&s.meta, &s.meta_at);
+            [&m.sublocation, &m.city, &m.state, &m.country]
+                .iter()
+                .any(|w| !w.is_empty())
+                || [&t.sublocation, &t.city, &t.state, &t.country]
+                    .iter()
+                    .any(|set| !set.is_unset())
+        },
+    },
+];
+
+/// The highest level this build reads and writes under: the last of
+/// either table, or [`VERSION`] when both are empty.
 pub const KNOWN: u32 = {
     let mut known = VERSION;
     let mut i = 0;
@@ -104,8 +182,25 @@ pub const KNOWN: u32 = {
         }
         i += 1;
     }
+    let mut i = 0;
+    while i < FILE_LEVELS.len() {
+        if FILE_LEVELS[i].level > known {
+            known = FILE_LEVELS[i].level;
+        }
+        i += 1;
+    }
     known
 };
+
+/// The write floor `s`'s fields outside its states raise it to: the
+/// highest file level it holds, else [`VERSION`].
+pub fn file_floor(s: &Sidecar) -> u32 {
+    FILE_LEVELS
+        .iter()
+        .filter(|l| (l.holds)(s))
+        .map(|l| l.level)
+        .fold(VERSION, u32::max)
+}
 
 /// The write floor of a file whose written states are `edits`: the
 /// highest level any of them holds, else [`VERSION`].
@@ -136,17 +231,83 @@ mod tests {
     /// none is ever skipped or given twice, and the highest is known.
     #[test]
     fn the_levels_run_up_from_the_schema_s_next() {
-        let mut next = VERSION + 1;
-        for l in LEVELS {
-            assert_eq!(l.level, next, "{}", l.name);
-            next += 1;
+        // A file level shares a state level only where the field landed
+        // before that level was handed out: said here, one by one.
+        const SHARED: &[(u32, &str)] = &[(11, "meta location")];
+        let states: Vec<u32> = LEVELS.iter().map(|l| l.level).collect();
+        let files: Vec<u32> = FILE_LEVELS.iter().map(|l| l.level).collect();
+        for table in [&states, &files] {
+            assert!(table.windows(2).all(|w| w[0] < w[1]), "{table:?}");
         }
-        assert_eq!(KNOWN, next - 1);
+        for l in FILE_LEVELS {
+            assert!(
+                !states.contains(&l.level) || SHARED.contains(&(l.level, l.name)),
+                "{}: level {} is a state's; a file field takes the next one",
+                l.name,
+                l.level
+            );
+        }
+        let mut all: Vec<u32> = states.iter().chain(&files).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        let want: Vec<u32> = (VERSION + 1..=KNOWN).collect();
+        assert_eq!(all, want, "none skipped, the highest known");
         assert_eq!(write_floor(&[Edit::default()]), VERSION);
         let mut rough = Edit::default();
         rough.grain.roughness = 0.8;
         assert_eq!(write_floor([&Edit::default(), &rough]), 11);
         assert!((LEVELS[0].holds)(&rough));
+    }
+
+    /// Effects with an Amount over zero hold level 19, switched off or
+    /// not; an inert radius with every Amount at zero holds none, so an
+    /// older build still writes the file.
+    #[test]
+    fn effects_with_an_amount_hold_level_19_on_or_off() {
+        let mut edit = Edit::default();
+        edit.effects.bloom.radius = 0.01;
+        edit.effects.halation.hue = 10.0;
+        assert_eq!(write_floor([&edit]), VERSION);
+        edit.effects.diffusion.amount = 0.2;
+        assert_eq!(write_floor([&edit]), 19);
+        assert!((LEVELS[8].holds)(&edit));
+        edit.effects.diffusion.enabled = false;
+        assert_eq!(write_floor([&edit]), 19);
+    }
+
+    /// A lens blur away from its default with an Amount holds level 20,
+    /// switched off or not; one at no Amount, or at its default (off),
+    /// holds none.
+    #[test]
+    fn a_lens_blur_holds_level_20_on_or_off() {
+        let mut edit = Edit::default();
+        edit.lens_blur.amount = 0.0;
+        edit.lens_blur.range = 0.3;
+        assert_eq!(write_floor([&edit]), VERSION);
+        edit.lens_blur = Default::default();
+        assert_eq!(write_floor([&edit]), VERSION);
+        edit.lens_blur.enabled = true;
+        assert_eq!(write_floor([&edit]), 20);
+        assert!((LEVELS[9].holds)(&edit));
+        edit.lens_blur.boost = 0.9;
+        edit.lens_blur.enabled = false;
+        assert_eq!(write_floor([&edit]), 20);
+    }
+
+    /// A film away from its default holds level 21, switched off or
+    /// not; at its default (off) it holds none.
+    #[test]
+    fn a_film_holds_level_21_on_or_off() {
+        let mut edit = Edit::default();
+        assert_eq!(write_floor([&edit]), VERSION);
+        edit.film.enabled = true;
+        assert_eq!(write_floor([&edit]), 21);
+        assert!((LEVELS[10].holds)(&edit));
+        edit.film.negative = "kodak_portra_400".into();
+        edit.film.enabled = false;
+        assert_eq!(write_floor([&edit]), 21);
+        edit.film = Default::default();
+        assert_eq!(write_floor([&edit]), VERSION);
     }
 
     /// An edit with a Depth shape, switched off or not, holds level 12,
@@ -239,5 +400,22 @@ mod tests {
         edit.geometry.stretch = 0.0;
         assert_eq!(write_floor([&edit]), 16);
         assert!(!(LEVELS[4].holds)(&edit) && (LEVELS[5].holds)(&edit));
+    }
+
+    /// An edit whose crop may pass the picture's edge holds level 18,
+    /// with a crop or without; one held on the picture holds nothing
+    /// of it, whatever its crop.
+    #[test]
+    fn a_crop_past_the_edge_holds_level_18() {
+        let mut edit = Edit::default();
+        edit.geometry.past_edge = true;
+        assert_eq!(write_floor([&edit]), 18);
+        assert!((LEVELS[7].holds)(&edit));
+        edit.lift = Some(1.0);
+        assert_eq!(write_floor([&Edit::default(), &edit]), 18);
+        edit.geometry.past_edge = false;
+        edit.geometry.angle = 5.0;
+        edit.geometry.crop = Some(crate::geometry::Crop::of([0.1, 0.1, 0.5, 0.5]));
+        assert_eq!(write_floor([&edit]), 13);
     }
 }

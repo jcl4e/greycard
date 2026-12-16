@@ -85,7 +85,8 @@ pub const KNOWN: [(i64, &str); 2] = [
     (1_504_001, "Lightroom Classic 15.4 to 16.0"),
 ];
 
-/// How many of a root's files are looked for to take a mapping.
+/// How many of a root's first files are looked for to take a mapping,
+/// beside a sample spread through them ([`GUESS_CHECKED`]).
 const CHECKED: usize = 5;
 
 /// Why a catalog could not be imported.
@@ -474,8 +475,13 @@ pub struct Written {
     pub crops: usize,
     pub crops_drawn_in: usize,
     pub crops_not_carried: BTreeMap<String, usize>,
+    /// Frames whose crop reaches past the picture's edge with Past the
+    /// edge on, as Lightroom had it: a crop carried so, or the whole
+    /// frame under a Transform with no crop ([`Cropped::past_edge`]).
+    pub crops_past_edge: usize,
     /// Lightroom's Transforms (an Upright, the sliders, or both)
-    /// carried as a turn and tilts, and those not carried by why.
+    /// carried as a turn, tilts, a stretch and a shear, and those not
+    /// carried by why.
     pub transforms: usize,
     pub transforms_not_carried: BTreeMap<String, usize>,
     /// Frames turned in Lightroom whose turn was carried; those Flipped
@@ -498,6 +504,17 @@ pub struct Written {
     pub read: u64,
 }
 
+/// What the report says of `n` crops let past the picture's edge
+/// ([`Written::crops_past_edge`]), `n` written as `said`: in the
+/// command's lines and the sheet's alike.
+fn past_edge_line(n: usize, said: &str) -> String {
+    if n == 1 {
+        format!("{said} reaches past the picture's edge")
+    } else {
+        format!("{said} reach past the picture's edge")
+    }
+}
+
 impl Written {
     /// What one frame's write counted, added to these: the counts the
     /// frame's sidecar and its crops and turns make.
@@ -507,6 +524,7 @@ impl Written {
         for (why, n) in frame.crops_not_carried {
             *self.crops_not_carried.entry(why).or_default() += n;
         }
+        self.crops_past_edge += frame.crops_past_edge;
         self.transforms += frame.transforms;
         for (why, n) in frame.transforms_not_carried {
             *self.transforms_not_carried.entry(why).or_default() += n;
@@ -556,8 +574,8 @@ pub struct Report {
     pub crops: usize,
     pub crops_found: usize,
     /// The developed images whose Transform (an Upright, the sliders,
-    /// or both) a turn and tilts come near, and those whose file was
-    /// found.
+    /// or both) the perspective's sliders reach, and those whose file
+    /// was found.
     pub transforms: usize,
     pub transforms_found: usize,
     /// The images with Lightroom's orientation; those whose orientation
@@ -655,6 +673,218 @@ fn import_on(
     stop: &AtomicBool,
     threads: usize,
 ) -> Result<Report, ImportError> {
+    import_looked(path, options, None, told, stop, threads).map(|(report, _)| report)
+}
+
+/// [`import_until`] with the [`Look`] of an import of the same catalog
+/// before it, a dry run's for its write: where the folders and files
+/// are and what each sidecar held is taken from it, and the disk is
+/// not asked again. Over a share the look is a round trip a folder and
+/// one a sidecar, and a sheet that checks and then writes paid it
+/// three times. The look given back is the one used, for the next.
+///
+/// `options.roots` must be what the look was made with, or what it
+/// took from them: they are not read again. A look of a catalog that
+/// has changed since, or of another library, is passed over and made
+/// afresh. What changed on the disk since the look: a file gone fails
+/// at its write and is named; one that came is not seen; and each
+/// sidecar is read again by its frame's write, which weighs it as the
+/// look would have where the two differ.
+pub fn import_from(
+    path: &Path,
+    options: &Options,
+    look: Option<Look>,
+    progress: &mut dyn FnMut(Progress),
+    stop: &AtomicBool,
+) -> Result<(Report, Look), ImportError> {
+    import_looked(path, options, look, progress, stop, write_threads())
+}
+
+/// How a catalog's file stood when it was read: its length and when it
+/// was last written, and its log's beside it.
+type Stamp = [Option<(u64, std::time::SystemTime)>; 2];
+
+fn stamp_of(catalog: &Path) -> Stamp {
+    let of = |p: &Path| {
+        let m = std::fs::metadata(p).ok()?;
+        Some((m.len(), m.modified().ok()?))
+    };
+    let mut log = catalog.as_os_str().to_owned();
+    log.push("-wal");
+    [of(catalog), of(Path::new(&log))]
+}
+
+/// What an import found on the disk before it wrote anything: where
+/// the catalog's folders and files are, and what the sidecars there
+/// held. Given to the next import of the catalog ([`import_from`]), it
+/// is not looked for again.
+#[derive(Debug, Clone)]
+pub struct Look {
+    catalog: PathBuf,
+    stamp: Stamp,
+    library: PathBuf,
+    /// Each root as [`map_roots`] reported it, its files not yet
+    /// counted.
+    roots: Vec<RootReport>,
+    local_roots: HashMap<i64, PathBuf>,
+    /// Where each image's file is, when its root is mapped and it is
+    /// there.
+    at: HashMap<i64, PathBuf>,
+    /// How many files were looked for, and how many of them were not
+    /// there.
+    files: usize,
+    missing: usize,
+    /// The files whose sidecars hold edits of their own, or would not
+    /// read.
+    kept: HashMap<i64, bool>,
+    /// Those that are Lightroom's alone, by the save they were looked at
+    /// in: replaced by the first image written to the file, and only
+    /// while no write of this run has saved over them.
+    lightroom_alone: HashMap<i64, u64>,
+    already: usize,
+    unreadable_sidecars: Vec<(PathBuf, String)>,
+}
+
+impl Look {
+    /// Whether it found every folder and every file of the catalog.
+    /// One that did not is worth making again when asked: the folder
+    /// may have been mounted since, or the files copied in.
+    pub fn whole(&self) -> bool {
+        self.missing == 0 && self.roots.iter().all(|r| r.confirmed)
+    }
+
+    /// Whether this is a look of the catalog at `path` as it stands
+    /// now, for the library of `options`.
+    fn fits(&self, path: &Path, stamp: &Stamp, options: &Options) -> bool {
+        self.catalog == path && self.stamp == *stamp && self.library == options.library
+    }
+
+    /// The look itself: each root's folder found, each file looked for
+    /// in its folder's listing, and each sidecar a listing does not
+    /// rule out read.
+    fn of(
+        path: &Path,
+        stamp: Stamp,
+        catalog: &Catalog,
+        options: &Options,
+        progress: &mut dyn FnMut(Progress),
+        stop: &AtomicBool,
+    ) -> Result<Look, ImportError> {
+        let stopped = || {
+            if stop.load(Ordering::Relaxed) {
+                Err(ImportError::Stopped)
+            } else {
+                Ok(())
+            }
+        };
+        let near = Near::of(path, &options.library);
+        let (roots, local_roots) = map_roots(catalog, &options.roots, &near, progress, stop)?;
+        // A stop during the last root's search left its candidates short.
+        stopped()?;
+        // Looking for each file, then reading each one's sidecar.
+        let looking =
+            catalog.images.len() + catalog.images.iter().filter(|i| i.master.is_none()).count();
+        let mut looked = 0;
+        // Where each image's file is, when its root is mapped and it is
+        // there.
+        let mut at: HashMap<i64, PathBuf> = HashMap::new();
+        let mut files: HashMap<i64, bool> = HashMap::new();
+        // Each folder listed once, for both looks.
+        let mut listings = listing::Listings::default();
+        for image in &catalog.images {
+            stopped()?;
+            looked += 1;
+            if looked % 25 == 0 {
+                progress(Progress::Looking {
+                    done: looked,
+                    of: looking,
+                });
+            }
+            let Some(local) = local_roots.get(&image.root) else {
+                files.entry(image.file).or_insert(false);
+                continue;
+            };
+            let Some(path) = under(local, &image.relative) else {
+                files.entry(image.file).or_insert(false);
+                continue;
+            };
+            let there = *files
+                .entry(image.file)
+                .or_insert_with(|| listings.is_file(&path));
+            if there {
+                at.insert(image.id, path);
+            }
+        }
+        let mut already = 0;
+        let mut unreadable_sidecars = Vec::new();
+        // The sidecars there already, a frame's own image standing for
+        // its file.
+        let mut kept: HashMap<i64, bool> = HashMap::new();
+        // Those that are Lightroom's alone, by the save they were looked at
+        // in: replaced by the first image written to the file, and only
+        // while no write of this run has saved over them.
+        let mut lightroom_alone: HashMap<i64, u64> = HashMap::new();
+        for image in catalog.images.iter().filter(|i| i.master.is_none()) {
+            stopped()?;
+            looked += 1;
+            if looked % 25 == 0 {
+                progress(Progress::Looking {
+                    done: looked,
+                    of: looking,
+                });
+            }
+            let Some(raw) = at.get(&image.id) else {
+                continue;
+            };
+            if !listings.may_have_sidecar(raw) {
+                continue;
+            }
+            match Sidecar::load_as_file(raw) {
+                Ok(Some(s)) if has_content(&s) => {
+                    already += 1;
+                    kept.insert(image.file, true);
+                }
+                Ok(Some(s)) if lightroom_only(&s) => {
+                    lightroom_alone.insert(image.file, s.saved);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    unreadable_sidecars.push((raw.clone(), e.to_string()));
+                    kept.insert(image.file, true);
+                }
+            }
+        }
+        progress(Progress::Looking {
+            done: looked,
+            of: looking,
+        });
+        Ok(Look {
+            catalog: path.to_path_buf(),
+            stamp,
+            library: options.library.clone(),
+            roots,
+            local_roots,
+            at,
+            files: files.len(),
+            missing: files.values().filter(|there| !**there).count(),
+            kept,
+            lightroom_alone,
+            already,
+            unreadable_sidecars,
+        })
+    }
+}
+
+/// [`import_on`], on the look of an import before it where one
+/// fits ([`import_from`]), and the look it used.
+fn import_looked(
+    path: &Path,
+    options: &Options,
+    look: Option<Look>,
+    told: &mut dyn FnMut(Progress),
+    stop: &AtomicBool,
+    threads: usize,
+) -> Result<(Report, Look), ImportError> {
     let stopped = || {
         if stop.load(Ordering::Relaxed) {
             Err(ImportError::Stopped)
@@ -671,6 +901,9 @@ fn import_on(
         }
         told(p);
     };
+    // Before the read, so a catalog written during it is not taken for
+    // the one read.
+    let stamp = stamp_of(path);
     let catalog = read(path)?;
     log::info!(
         "importing the catalog {} ({}, schema {}), {}: {} roots, {} images, {} files",
@@ -687,10 +920,22 @@ fn import_on(
         catalog.images.iter().filter(|i| i.master.is_none()).count(),
     );
     stopped()?;
-    let near = Near::of(path, &options.library);
-    let (roots, local_roots) = map_roots(&catalog, &options.roots, &near, progress, stop)?;
-    // A stop during the last root's search left its candidates short.
-    stopped()?;
+    let reused = look.as_ref().is_some_and(|l| l.fits(path, &stamp, options));
+    let look = match look {
+        Some(look) if reused => {
+            log::info!("the catalog's folders, files and sidecars as the look before found them");
+            look
+        }
+        _ => Look::of(path, stamp, &catalog, options, progress, stop)?,
+    };
+    let Look {
+        roots,
+        local_roots,
+        at,
+        kept,
+        lightroom_alone,
+        ..
+    } = &look;
     let mut report = Report {
         catalog: path.to_path_buf(),
         schema: catalog.schema,
@@ -701,42 +946,9 @@ fn import_on(
         wal: catalog.wal,
         ..Report::default()
     };
-    // Looking for each file, then reading each one's sidecar.
-    let looking =
-        catalog.images.len() + catalog.images.iter().filter(|i| i.master.is_none()).count();
-    let mut looked = 0;
-    // Where each image's file is, when its root is mapped and it is
-    // there.
-    let mut at: HashMap<i64, PathBuf> = HashMap::new();
-    let mut files: HashMap<i64, bool> = HashMap::new();
-    // Each folder listed once, for both looks.
-    let mut listings = listing::Listings::default();
-    for image in &catalog.images {
-        stopped()?;
-        looked += 1;
-        if looked % 25 == 0 {
-            progress(Progress::Looking {
-                done: looked,
-                of: looking,
-            });
-        }
-        let Some(local) = local_roots.get(&image.root) else {
-            files.entry(image.file).or_insert(false);
-            continue;
-        };
-        let Some(path) = under(local, &image.relative) else {
-            files.entry(image.file).or_insert(false);
-            continue;
-        };
-        let there = *files
-            .entry(image.file)
-            .or_insert_with(|| listings.is_file(&path));
-        if there {
-            at.insert(image.id, path);
-        }
-    }
     report.roots = roots
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|mut r| {
             let id = catalog
                 .roots
@@ -752,7 +964,9 @@ fn import_on(
             r
         })
         .collect();
-    report.files = files.len();
+    report.files = look.files;
+    report.already = look.already;
+    report.unreadable_sidecars = look.unreadable_sidecars.clone();
     report.copies = catalog.images.iter().filter(|i| i.master.is_some()).count();
     report.found = at.len();
     report.missing = report.images - report.found;
@@ -874,50 +1088,6 @@ fn import_on(
     }
     report.keywords = keywords.len();
 
-    // The sidecars there already, a frame's own image standing for
-    // its file.
-    let mut kept: HashMap<i64, bool> = HashMap::new();
-    // Those that are Lightroom's alone, by the save they were looked at
-    // in: replaced by the first image written to the file, and only
-    // while no write of this run has saved over them.
-    let mut lightroom_alone: HashMap<i64, u64> = HashMap::new();
-    for image in catalog.images.iter().filter(|i| i.master.is_none()) {
-        stopped()?;
-        looked += 1;
-        if looked % 25 == 0 {
-            progress(Progress::Looking {
-                done: looked,
-                of: looking,
-            });
-        }
-        let Some(raw) = at.get(&image.id) else {
-            continue;
-        };
-        if !listings.may_have_sidecar(raw) {
-            continue;
-        }
-        match Sidecar::load_as_file(raw) {
-            Ok(Some(s)) if has_content(&s) => {
-                report.already += 1;
-                kept.insert(image.file, true);
-            }
-            Ok(Some(s)) if lightroom_only(&s) => {
-                lightroom_alone.insert(image.file, s.saved);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                report
-                    .unreadable_sidecars
-                    .push((raw.clone(), e.to_string()));
-                kept.insert(image.file, true);
-            }
-        }
-    }
-    progress(Progress::Looking {
-        done: looked,
-        of: looking,
-    });
-
     // The collections, under the set named for the catalog.
     let top = match &options.set {
         Some(set) => set.trim().trim_matches('/').to_string(),
@@ -934,7 +1104,7 @@ fn import_on(
         .map(|p| crate::canonical(p).unwrap_or_else(|_| p.clone()));
     let mut plain: Vec<(&Node, String)> = Vec::new();
     let mut smart: Vec<(String, Saved)> = Vec::new();
-    let known = Known::of(&catalog, &options.library, &at);
+    let known = Known::of(&catalog, &options.library, at);
     for node in &catalog.nodes {
         let quick = node.system && node.kind == Kind::Plain;
         let own = if quick {
@@ -1000,7 +1170,7 @@ fn import_on(
         report.already,
     );
     if !options.write {
-        return Ok(report);
+        return Ok((report, look));
     }
     // The last word a stop has: from here the write goes to its end.
     stopped()?;
@@ -1047,7 +1217,9 @@ fn import_on(
                 }
                 if let Some(placement) = wrote {
                     written.sidecars += 1;
-                    if frame.held {
+                    // Held and not forced, it was written only because
+                    // the sidecar the look saw was gone: over nothing.
+                    if frame.held && options.force {
                         written.written_over += 1;
                     }
                     written.frames.push(frame.raw.clone());
@@ -1152,7 +1324,7 @@ fn import_on(
 
     write_stacks(
         &catalog,
-        &at,
+        at,
         &versions,
         (&mut hashes, &mut keys),
         &dir,
@@ -1205,6 +1377,22 @@ fn import_on(
         })?;
         written.roots = added;
     }
+    // The frames found in another program's package below the root that
+    // holds them (a catalog's root inside an Apple Photos library, or a
+    // library root above one): the walks do not go in, so they are never
+    // rows. Said in the log only, for now.
+    let packaged = in_packages(
+        catalog.images.iter().map(|i| (i.id, i.root)),
+        at,
+        local_roots,
+        &written.roots,
+    );
+    if packaged > 0 {
+        log::info!(
+            "the catalog: {packaged} frames found inside another program's package below \
+             a root, which the library's walks do not go into; not indexed"
+        );
+    }
     log::info!(
         "the catalog written: {} sidecars ({} written over), {} left alone, {} failed; \
          {} collections, {} joined, {} smart, {} stacks",
@@ -1218,7 +1406,42 @@ fn import_on(
         written.stacks,
     );
     report.written = Some(written);
-    Ok(report)
+    Ok((report, look))
+}
+
+/// How many of the images found (`at`), each its id and its catalog
+/// root's, lie in another program's package below the root that holds
+/// them: below their catalog root's local folder, or with that folder
+/// itself in a package below the library root it was found under
+/// (`rooted`).
+fn in_packages(
+    images: impl Iterator<Item = (i64, i64)>,
+    at: &HashMap<i64, PathBuf>,
+    local_roots: &HashMap<i64, PathBuf>,
+    rooted: &[(PathBuf, Rooted)],
+) -> usize {
+    use greycard_core::decode::is_in_package;
+    let covered_in_package = |local: &Path| {
+        let canonical = crate::canonical(local).unwrap_or_else(|_| local.to_path_buf());
+        rooted.iter().any(|(dir, said)| {
+            *dir == canonical
+                && matches!(said, Rooted::Under(by)
+                    if canonical.strip_prefix(by).is_ok_and(is_in_package))
+        })
+    };
+    let whole: HashMap<i64, bool> = local_roots
+        .iter()
+        .map(|(id, local)| (*id, covered_in_package(local)))
+        .collect();
+    images
+        .filter(|(id, root)| {
+            let (Some(path), Some(local)) = (at.get(id), local_roots.get(root)) else {
+                return false;
+            };
+            whole.get(root).copied().unwrap_or(false)
+                || path.strip_prefix(local).is_ok_and(is_in_package)
+        })
+        .count()
 }
 
 /// Whether a sidecar holds anything an import would write over: one
@@ -1295,21 +1518,34 @@ struct FrameRead {
 
 impl FrameRead {
     fn of(raw: &Path) -> FrameRead {
+        Self::read(raw).0
+    }
+
+    /// [`FrameRead::of`], and the error that reaching the file gave when
+    /// it is not there to read: gone since the look, say, which a write
+    /// fails by name rather than lay a sidecar beside nothing. A file
+    /// that is there and does not read is read as nothing, as before.
+    fn read(raw: &Path) -> (FrameRead, Option<std::io::Error>) {
+        let gone = || std::fs::metadata(raw).err();
         if greycard_core::picture::is_picture_path(raw) {
             // A picture's probe is its head; its stance, the whole of it.
-            return FrameRead {
+            let probe = greycard_core::picture::probe_path(raw).ok();
+            let stance = greycard_core::decode::stance_path(raw).ok();
+            let missing = (probe.is_none() || stance.is_none()).then(gone).flatten();
+            let read = FrameRead {
                 starting: Edit::for_picture(),
                 camera: None,
-                taken: greycard_core::picture::probe_path(raw)
-                    .ok()
-                    .and_then(|p| p.taken),
-                stance: greycard_core::decode::stance_path(raw).ok(),
+                taken: probe.and_then(|p| p.taken),
+                stance,
                 bytes: 0,
                 hash: None,
             };
+            return (read, missing);
         }
         // A clip or a layered file in the catalog is no raw: nothing of
-        // it read, as the probes' errors left it before.
+        // it read, as the probes' errors left it before; only whether it
+        // is there asked.
+        let mut missing = None;
         let read = greycard_core::decode::is_raw_path(raw).then(|| {
             #[cfg(test)]
             if bench::the_old_way(raw) {
@@ -1327,19 +1563,24 @@ impl FrameRead {
             ),
             Some(Err(e)) => {
                 log::debug!("{}: {e}", raw.display());
+                missing = gone();
                 (None, None, 0, None)
             }
-            None => (None, None, 0, None),
+            None => {
+                missing = gone();
+                (None, None, 0, None)
+            }
         };
         let (starting, camera) = starting_of(probe.as_ref());
-        FrameRead {
+        let read = FrameRead {
             starting,
             camera,
             taken: probe.and_then(|p| p.taken),
             stance,
             bytes,
             hash,
-        }
+        };
+        (read, missing)
     }
 }
 
@@ -1725,12 +1966,22 @@ fn write_frames(
 /// write is not forced, else written. `unwritten`: no frame before it
 /// on the file has saved a sidecar there in this run.
 fn write_one(frame: &Frame<'_>, options: &Options, unwritten: bool) -> Wrote {
-    if frame.held && !options.force {
+    // Held when looked at, and until a frame of this run has saved a
+    // sidecar there: that happens only where the one the look saw was
+    // gone by the write (below), and a later frame's find is that write.
+    let mut held = frame.held && unwritten;
+    if held && !options.force {
         let found = match Sidecar::load_as_file(frame.raw) {
-            Ok(Some(s)) => versions_of(&s, frame.copies),
-            _ => Vec::new(),
+            Ok(Some(s)) => Some(versions_of(&s, frame.copies)),
+            // Gone since the look, which may be a sheet's of a while
+            // ago ([`import_from`]): written as a frame that had none.
+            Ok(None) => None,
+            Err(_) => Some(Vec::new()),
         };
-        return Wrote::LeftAlone(found);
+        match found {
+            Some(found) => return Wrote::LeftAlone(found),
+            None => held = false,
+        }
     }
     let mut counted = Written::default();
     let looked = Looked {
@@ -1738,7 +1989,8 @@ fn write_one(frame: &Frame<'_>, options: &Options, unwritten: bool) -> Wrote {
         // The look saw no sidecar of the file: what the write finds is
         // weighed as the look would have, until a frame of this run has
         // saved one there (a later one's find is that write).
-        unseen: unwritten && !frame.held && frame.lightroom.is_none(),
+        unseen: unwritten && !held && frame.lightroom.is_none(),
+        unwritten,
         force: options.force,
     };
     match write_frame(
@@ -1782,6 +2034,9 @@ struct Looked {
     /// none, which a sidecar made since, or a name the volume folds
     /// otherwise, can make wrong. The write's own find decides.
     unseen: bool,
+    /// No frame before this one on the file has saved a sidecar there
+    /// in this run: what is there is not this run's own write.
+    unwritten: bool,
     /// The write goes over a sidecar holding edits of its own.
     force: bool,
 }
@@ -1789,8 +2044,9 @@ struct Looked {
 /// What [`write_frame`] did.
 enum Done {
     Written(FrameWritten),
-    /// Left alone: a sidecar the look did not see holds edits of the
-    /// user's own. Each copy's version found by its name there.
+    /// Left alone: the sidecar holds edits of the user's own that the
+    /// look did not see, there was none then or it was Lightroom's
+    /// alone. Each copy's version found by its name there.
     LeftAlone(Vec<(i64, Option<String>)>),
 }
 
@@ -1805,35 +2061,63 @@ fn write_frame(
     looked: Looked,
     written: &mut Written,
 ) -> Result<Done, String> {
-    let FrameRead {
-        starting,
-        camera,
-        taken,
-        stance,
-        bytes,
-        hash,
-    } = {
+    // A catalog silent on the rating (NULL: never rated in Lightroom)
+    // leaves the first `.gcd` the camera's stars, as an open would lay
+    // them; a 0 it states is a rating, and stays. They are in the raw's
+    // pieces the read below brings in, kept for them
+    // ([`greycard_core::kept`]) rather than the raw opened again: kept
+    // where the look saw no sidecar, which is where they are asked for
+    // but for a sidecar gone since.
+    let may_want_stars = !image.rated && looked.unseen;
+    let mut kept = greycard_core::kept::Kept::for_rating();
+    let (
+        FrameRead {
+            starting,
+            camera,
+            taken,
+            stance,
+            bytes,
+            hash,
+        },
+        missing,
+    ) = {
         // One frame's raw read at a time: on a share that waits on its
         // disk's seeks, readers side by side are slower than one; the
         // threads win on the sidecars' writes, a run of round trips.
         let _one = READING.lock().unwrap_or_else(|e| e.into_inner());
-        FrameRead::of(raw)
+        if may_want_stars {
+            kept.keep(|| FrameRead::read(raw))
+        } else {
+            FrameRead::read(raw)
+        }
     };
+    // Gone since the look: failed by name, no sidecar laid beside it.
+    if let Some(e) = missing {
+        return Err(e.to_string());
+    }
+    // Held for the stars, not counted against a reader waiting on the
+    // buffers a file's length.
+    kept.set_aside();
     written.read += bytes;
-    // Started where a frame with no sidecar starts (§724), so a line
-    // nobody developed builds on the same start either way. Found once,
-    // for the load and for where the save goes ([`placement_for`]).
+    // Found once: for the load, for where the save goes
+    // ([`placement_for`]), and for whether the camera's stars are asked.
     let found_at = Sidecar::find(raw);
+    let wants_stars = !image.rated && found_at.is_none();
+    // Started where a frame with no sidecar starts (§724), so a line
+    // nobody developed builds on the same start either way.
     let found = found_at
         .as_deref()
         .map(|at| Sidecar::read(at, &starting))
         .transpose()
         .map_err(|e| e.to_string())?;
-    // A sidecar the look did not see is weighed here as the look weighs
-    // one: holding edits of the user's own, it is left alone unless the
-    // write is forced; Lightroom's alone, it is replaced.
+    // The sidecar as it is now is weighed here as the look weighs one,
+    // whatever the look said of it: the look may be a sheet's of a
+    // while ago ([`import_from`]), and a sidecar made or edited since
+    // is the user's. Holding edits of the user's own, it is left alone
+    // unless the write is forced; Lightroom's alone, it is replaced.
+    // Not one a frame of this run saved: that is the write's own.
     let mut lightroom_alone = looked.lightroom;
-    if looked.unseen
+    if looked.unwritten
         && let Some(f) = &found
     {
         if has_content(f) && !looked.force {
@@ -1898,18 +2182,19 @@ fn write_frame(
         sidecar.lightroom = laid;
         changed = true;
     }
-    // A catalog silent on the rating (NULL: never rated in Lightroom)
-    // leaves the first `.gcd` the camera's stars, as an open would lay
-    // them; a 0 it states is a rating, and stays.
-    if !image.rated {
-        greycard_edit_io::on_disk::camera_stars_on_first(raw, &mut sidecar);
+    // The camera's stars, from the raw's pieces kept. No `.gcd` by this
+    // write's own find: not looked for again.
+    if wants_stars {
+        kept.keep(|| greycard_edit_io::on_disk::camera_stars_on_new(raw, &mut sidecar));
     }
+    drop(kept);
     let label = greycard_edit::history::import_label("Lightroom");
     let turn = sidecar.turn;
     let mut tally = |cropped: Cropped, transformed: Transformed, turned: Turned| {
+        written.crops_past_edge += usize::from(cropped.past_edge());
         match cropped {
-            Cropped::None => {}
-            Cropped::Carried { drawn_in } => {
+            Cropped::None | Cropped::WholePastEdge => {}
+            Cropped::Carried { drawn_in, .. } => {
                 written.crops += 1;
                 written.crops_drawn_in += usize::from(drawn_in);
             }
@@ -2096,12 +2381,24 @@ fn write_stacks(
 
 /// Where a root not mapped may be now, beside where the catalog says:
 /// a folder of the root's name beside the catalog (a shoot's catalog
-/// usually sits beside its pictures' folder), or under one of the
-/// library's roots.
+/// usually sits beside its pictures' folder) or above it (a catalog
+/// kept inside its root), or under one of the library's roots.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Near {
     pub(crate) catalog_dir: Option<PathBuf>,
     pub(crate) roots: Vec<PathBuf>,
+    /// The folders under the library's roots, each with its root, as
+    /// [`Near::walk`] found them: walked once, for every root of the
+    /// catalog that is looked for there.
+    under: std::cell::OnceCell<Vec<(PathBuf, PathBuf)>>,
+}
+
+/// How a walk under the library's roots ended ([`Near::walk`]).
+enum Walk {
+    /// Each root to its end.
+    Done,
+    /// Told to stop: the import is over.
+    Stopped,
 }
 
 /// How deep under a library's root a root's folder is looked for.
@@ -2127,7 +2424,44 @@ impl Near {
                 .ok()
                 .and_then(|p| p.parent().map(Path::to_path_buf)),
             roots: Vec::new(),
+            under: std::cell::OnceCell::new(),
         }
+    }
+
+    /// Every folder under the library's roots, each with its root:
+    /// the root itself, then its folders a level at a time, three deep,
+    /// in name order within a folder; hidden ones and other programs'
+    /// packages left out. `stop` ends the walk.
+    fn walk(&self, stop: &AtomicBool) -> (Vec<(PathBuf, PathBuf)>, Walk) {
+        let mut out: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for root in &self.roots {
+            if root.is_dir() {
+                out.push((root.clone(), root.clone()));
+            }
+            let mut level = vec![root.clone()];
+            for _ in 0..NEAR_DEPTH {
+                let mut next = Vec::new();
+                for dir in &level {
+                    if stop.load(Ordering::Relaxed) {
+                        return (out, Walk::Stopped);
+                    }
+                    let Ok(entries) = std::fs::read_dir(dir) else {
+                        continue;
+                    };
+                    let mut subs: Vec<PathBuf> = entries
+                        .flatten()
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                        .map(|e| e.path())
+                        .filter(|p| !greycard_core::decode::is_passed_over(p))
+                        .collect();
+                    subs.sort();
+                    next.extend(subs);
+                }
+                out.extend(next.iter().map(|d| (d.clone(), root.clone())));
+                level = next;
+            }
+        }
+        (out, Walk::Done)
     }
 
     /// Every folder that may be the root named `name`, and how each was
@@ -2151,6 +2485,14 @@ impl Near {
             if let Some(up) = dir.parent() {
                 beside.push(up.join(name));
             }
+            // A catalog kept inside its root, a folder or two down: a
+            // folder above it of the root's name. Each is taken only on
+            // the sample of its files, so a name alone takes nothing.
+            for above in dir.ancestors().skip(1).filter(|a| named(a)) {
+                if !beside.iter().any(|b| b == above) {
+                    beside.push(above.to_path_buf());
+                }
+            }
             out.extend(
                 beside
                     .into_iter()
@@ -2158,40 +2500,25 @@ impl Near {
                     .map(|d| (d, Found::BesideCatalog)),
             );
         }
-        for root in &self.roots {
-            if named(root) && root.is_dir() {
-                out.push((root.clone(), Found::UnderRoot(root.clone())));
-            }
-            let mut level = vec![root.clone()];
-            for _ in 0..NEAR_DEPTH {
-                let mut next = Vec::new();
-                for dir in &level {
-                    if stop.load(Ordering::Relaxed) {
-                        return out;
-                    }
-                    let Ok(entries) = std::fs::read_dir(dir) else {
-                        continue;
-                    };
-                    let mut subs: Vec<PathBuf> = entries
-                        .flatten()
-                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            !p.file_name()
-                                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                        })
-                        .collect();
-                    subs.sort();
-                    next.extend(subs);
+        // One walk for every root of the catalog looked for; one a stop
+        // cut short is not kept, the look being over.
+        let walked;
+        let under: &[(PathBuf, PathBuf)] = match self.under.get() {
+            Some(under) => under,
+            None => match self.walk(stop) {
+                (short, Walk::Stopped) => {
+                    walked = short;
+                    &walked
                 }
-                out.extend(
-                    next.iter()
-                        .filter(|d| named(d))
-                        .map(|d| (d.clone(), Found::UnderRoot(root.clone()))),
-                );
-                level = next;
-            }
-        }
+                (under, Walk::Done) => self.under.get_or_init(|| under),
+            },
+        };
+        out.extend(
+            under
+                .iter()
+                .filter(|(dir, _)| named(dir))
+                .map(|(dir, root)| (dir.clone(), Found::UnderRoot(root.clone()))),
+        );
         out.dedup_by(|a, b| a.0 == b.0);
         out
     }
@@ -2689,11 +3016,14 @@ pub(crate) fn map_roots(
             .iter()
             .filter(|i| i.root == root.id && i.master.is_none())
             .collect();
-        let sample: Vec<&Image> = own.iter().take(CHECKED).copied().collect();
-        let guess_sample: Vec<&Image> = evenly(own.len(), GUESS_CHECKED)
-            .into_iter()
-            .map(|i| own[i])
-            .collect();
+        let spread = evenly(own.len(), GUESS_CHECKED);
+        let guess_sample: Vec<&Image> = spread.iter().map(|&i| own[i]).collect();
+        // Its first files and the spread sample both, so a root whose
+        // first shoot was moved away is still known by the rest.
+        let mut taking: Vec<usize> = (0..own.len().min(CHECKED)).chain(spread).collect();
+        taking.sort_unstable();
+        taking.dedup();
+        let sample: Vec<&Image> = taking.into_iter().map(|i| own[i]).collect();
         let found_under = |dir: &Path| {
             sample
                 .iter()
@@ -2701,13 +3031,13 @@ pub(crate) fn map_roots(
                 .count()
         };
         // Given, it is taken or not on its own word; where the catalog
-        // says, on any of its first files there. Else a guess: of the
-        // folders of its name near the catalog or under the library's
-        // roots, the one holding most of a sample spread through its
-        // files, every one of them or all but one at their sizes, the
-        // nearest of those holding as many. A folder of the name with a
-        // file or two of the same names is another shoot's, and is
-        // passed over.
+        // says, on any of its first files or of a sample spread through
+        // them there. Else a guess: of the folders of its name near the
+        // catalog or under the library's roots, the one holding most of
+        // a sample spread through its files, every one of them or all
+        // but one at their sizes, the nearest of those holding as many.
+        // A folder of the name with a file or two of the same names is
+        // another shoot's, and is passed over.
         let mut guessed: Option<Held> = None;
         let mut missed: Option<NearMiss> = None;
         let (local, how) = match mapped {
@@ -2715,11 +3045,15 @@ pub(crate) fn map_roots(
             None => {
                 let here = PathBuf::from(&root.path);
                 let as_said = (here.is_absolute() && here.is_dir()).then_some(here);
+                // At the first file there: on a share, each look is a
+                // round trip, and the sample is counted again once taken.
                 let holds = |dir: &Path| {
                     if sample.is_empty() {
                         dir.is_dir()
                     } else {
-                        found_under(dir) > 0
+                        sample
+                            .iter()
+                            .any(|i| under(dir, &i.relative).is_some_and(|p| p.is_file()))
                     }
                 };
                 match as_said {
@@ -3321,7 +3655,13 @@ fn write_ahead(path: &Path) -> bool {
 }
 
 /// The catalog as an SQLite URI opened immutable: read as it stands,
-/// with no lock taken and no file made beside it.
+/// with no lock taken and no file made beside it. A slashed absolute
+/// path as `file://...?immutable=1`: `file:///C:/...` on Windows,
+/// `file:///home/...` elsewhere, `file:////server/share/...` for a UNC
+/// path (the bundled SQLite is built without `SQLITE_ALLOW_URI_AUTHORITY`,
+/// so the empty authority is the only one it takes), and a verbatim
+/// `//?/...` name passed straight through, which SQLite reads as the
+/// verbatim path it is.
 fn immutable_uri(path: &Path) -> String {
     let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let text = full.to_string_lossy().replace('\\', "/");
@@ -3802,8 +4142,8 @@ impl Report {
             out.line(
                 "transforms",
                 &format!(
-                    "{}, {} of them found: each {would} carried as the turn and the tilts \
-                     nearest it where its file says its size, its crop placed through it",
+                    "{}, {} of them found: each {would} carried as a turn, tilts, a stretch, \
+                     and a shear where its file says its size, its crop placed through it",
                     self.transforms, self.transforms_found
                 ),
             );
@@ -3988,20 +4328,35 @@ impl Report {
                         w.collections, w.joined, w.collections_there, w.smart, w.smart_there
                     ),
                 );
-                let mut crops = format!("{} carried", w.crops);
-                if w.crops_drawn_in > 0 {
-                    crops.push_str(&format!(
-                        ", {} of them drawn in to stay on the turned picture",
-                        w.crops_drawn_in
+                let mut crops = Vec::new();
+                if w.crops + w.crops_not_carried.values().sum::<usize>() > 0 {
+                    let mut carried = format!("{} carried", w.crops);
+                    if w.crops_drawn_in > 0 {
+                        carried.push_str(&format!(
+                            ", {} of them drawn in to stay on the turned picture",
+                            w.crops_drawn_in
+                        ));
+                    }
+                    crops.push(carried);
+                }
+                // A crop past the edge exports black where the picture
+                // does not cover it: said, so that is no surprise.
+                if w.crops_past_edge > 0 {
+                    crops.push(past_edge_line(
+                        w.crops_past_edge,
+                        &w.crops_past_edge.to_string(),
                     ));
                 }
                 if !w.crops_not_carried.is_empty() {
-                    crops.push_str(&format!("; not: {}", counted(&w.crops_not_carried)));
+                    crops.push(format!("not: {}", counted(&w.crops_not_carried)));
                 }
-                if w.crops + w.crops_not_carried.values().sum::<usize>() > 0 {
-                    out.line("crops", &crops);
+                if !crops.is_empty() {
+                    out.line("crops", &crops.join("; "));
                 }
-                let mut transforms = format!("{} carried as a turn and tilts", w.transforms);
+                let mut transforms = format!(
+                    "{} carried as a turn, tilts, a stretch, and a shear",
+                    w.transforms
+                );
                 if !w.transforms_not_carried.is_empty() {
                     transforms.push_str(&format!("; not: {}", counted(&w.transforms_not_carried)));
                 }
@@ -4074,6 +4429,34 @@ pub(crate) mod tests {
     use crate::index::tests::scratch;
     use std::io::Write;
 
+    /// The frames found inside another program's package below their
+    /// root are counted, whether the package is below the catalog root's
+    /// folder or holds that folder below a library root.
+    #[test]
+    fn frames_in_packages_are_counted() {
+        let (lib_root, local, inner) = (
+            PathBuf::from("/nas/archive"),
+            PathBuf::from("/nas/archive/2020"),
+            PathBuf::from("/nas/archive/Old.photoslibrary/Masters"),
+        );
+        let at: HashMap<i64, PathBuf> = [
+            (1, local.join("day/a.cr3")),
+            (2, local.join("Previews.lrdata/b.dng")),
+            (3, inner.join("c.cr3")),
+        ]
+        .into();
+        let local_roots: HashMap<i64, PathBuf> = [(10, local.clone()), (11, inner.clone())].into();
+        let rooted = vec![
+            (local.clone(), Rooted::Under(lib_root.clone())),
+            (inner.clone(), Rooted::Under(lib_root.clone())),
+        ];
+        let images = [(1, 10), (2, 10), (3, 11), (4, 10)];
+        assert_eq!(
+            in_packages(images.into_iter(), &at, &local_roots, &rooted),
+            2
+        );
+    }
+
     /// A catalog's develop table as Lightroom writes one, cut down.
     const DEVELOP: &str = "s = { AutoLateralCA = 1,\n\
         CameraProfile = \"Adobe Standard\",\n\
@@ -4110,12 +4493,36 @@ pub(crate) mod tests {
         out
     }
 
+    /// A catalog being written, in one transaction, committed when this
+    /// is dropped: a statement outside one is a commit of its own, each
+    /// a wait on the disk. Drop it before the catalog is read by path.
+    pub(crate) struct Building(Connection);
+
+    impl std::ops::Deref for Building {
+        type Target = Connection;
+
+        fn deref(&self) -> &Connection {
+            &self.0
+        }
+    }
+
+    impl Drop for Building {
+        fn drop(&mut self) {
+            let committed = self.0.execute_batch("COMMIT;");
+            // A second panic would hide the test's own.
+            if !std::thread::panicking() {
+                committed.expect("the test's catalog committed");
+            }
+        }
+    }
+
     /// A catalog of the tables the import reads, in their columns, at
-    /// `schema`, empty.
-    pub(crate) fn empty_catalog(path: &Path, schema: &str) -> Connection {
-        let db = Connection::open(path).unwrap();
+    /// `schema`, empty, and open to be written.
+    pub(crate) fn empty_catalog(path: &Path, schema: &str) -> Building {
+        let db = Building(Connection::open(path).unwrap());
         db.execute_batch(
-            "CREATE TABLE Adobe_variablesTable (id_local INTEGER PRIMARY KEY, name, value);
+            "BEGIN;
+             CREATE TABLE Adobe_variablesTable (id_local INTEGER PRIMARY KEY, name, value);
              CREATE TABLE AgLibraryRootFolder (id_local INTEGER PRIMARY KEY, id_global,
                  absolutePath, name, relativePathFromCatalog);
              CREATE TABLE AgLibraryFolder (id_local INTEGER PRIMARY KEY, id_global, parentId,
@@ -5420,6 +5827,176 @@ pub(crate) mod tests {
         greycard_core::testing::remove_dir_retry(&s.dir);
     }
 
+    /// A catalog of 300 by 200 frames, one a file, each named and with
+    /// the develop settings given, written by an import: where it is,
+    /// where its frames are, and the report. Large enough that a 5
+    /// degree turn of the whole frame runs well past the edge.
+    fn past_edge_shoot(what: &str, frames: &[(&str, String)]) -> (PathBuf, PathBuf, Report) {
+        let dir = scratch(&format!("lrcat-{what}"));
+        let catalog = dir.join("Past.lrcat");
+        let here = dir.join("photos");
+        std::fs::create_dir_all(&here).unwrap();
+        let (w, h) = (300u32, 200u32);
+        let data = vec![30_000u16; (w * h * 3) as usize];
+        let db = empty_catalog(&catalog, "1504001");
+        db.execute_batch(
+            "ALTER TABLE Adobe_images ADD COLUMN fileWidth;
+             ALTER TABLE Adobe_images ADD COLUMN fileHeight;
+             ALTER TABLE Adobe_images ADD COLUMN orientation;
+             INSERT INTO AgLibraryRootFolder VALUES (1, 'r', 'D:/Past/', 'Past', NULL);
+             INSERT INTO AgLibraryFolder VALUES (2, 'f', NULL, '', 1);",
+        )
+        .unwrap();
+        for (i, (name, settings)) in frames.iter().enumerate() {
+            crate::fixture::write_frame_of(
+                &here.join(format!("{name}.tif")),
+                &crate::fixture::R5,
+                w,
+                h,
+                &data,
+            );
+            let (file, image) = (10 + i as i64, 100 + i as i64);
+            db.execute(
+                "INSERT INTO AgLibraryFile VALUES (?1, ?2, ?3, 'tif', 2)",
+                rusqlite::params![file, format!("f{i}"), name],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO Adobe_images (id_local, id_global, rootFile, masterImage, \
+                 copyName, rating, pick, fileWidth, fileHeight, orientation) \
+                 VALUES (?1, ?2, ?3, NULL, NULL, 0.0, 0.0, 300.0, 200.0, 'AB')",
+                rusqlite::params![image, format!("i{i}"), file],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO Adobe_imageDevelopSettings (image, text, processVersion, \
+                 hasDevelopAdjustmentsEx) VALUES (?1, ?2, '15.4', 1.0)",
+                rusqlite::params![image, settings],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let options = Options {
+            roots: vec![("D:/Past".into(), here.clone())],
+            library: dir.join("library").join("library.sqlite"),
+            write: true,
+            ..Options::default()
+        };
+        let report = import(&catalog, &options).unwrap();
+        (dir, here, report)
+    }
+
+    /// The written crops' line in the command's voice (after what the
+    /// catalog holds, under the same word) and in the sheet's.
+    fn crops_said(report: &Report) -> (Option<String>, Option<String>) {
+        let line = report
+            .lines()
+            .into_iter()
+            .rev()
+            .find(|(word, _)| word == "crops")
+            .map(|(_, said)| said);
+        let shown = report
+            .sheet(&|p| p.display().to_string())
+            .details
+            .into_iter()
+            .find(|(_, said)| said.starts_with("crops: "))
+            .map(|(_, said)| said);
+        (line, shown)
+    }
+
+    /// Whether the frame `name` under `here` was given Past the edge.
+    fn let_past(here: &Path, name: &str) -> bool {
+        Sidecar::load_as_file(&here.join(format!("{name}.tif")))
+            .unwrap()
+            .unwrap()
+            .current()
+            .geometry
+            .past_edge
+    }
+
+    /// A turned crop Lightroom let run past the picture's edge (no
+    /// Constrain Crop) comes with Past the edge on, and the report says
+    /// so in both voices; one it held there is drawn in, and one on the
+    /// picture is carried as it was, neither of them counted with it.
+    #[test]
+    fn a_crop_let_past_the_edge_is_counted_and_said() {
+        let whole = "CropLeft = 0, CropTop = 0, CropRight = 1, CropBottom = 1, CropAngle = 5";
+        let (dir, here, report) = past_edge_shoot(
+            "past-edge",
+            &[
+                (
+                    "on",
+                    "s = { Exposure2012 = 0.5, CropLeft = 0.25, CropRight = 0.75 }".into(),
+                ),
+                (
+                    "in",
+                    format!("s = {{ Exposure2012 = 0.5, {whole}, CropConstrainToWarp = 1 }}"),
+                ),
+                ("past", format!("s = {{ Exposure2012 = 0.5, {whole} }}")),
+            ],
+        );
+        let w = report.written.as_ref().unwrap();
+        assert_eq!(
+            (w.crops, w.crops_drawn_in, w.crops_past_edge),
+            (3, 1, 1),
+            "{report}"
+        );
+        assert!(w.crops_not_carried.is_empty(), "{report}");
+        let past = |name: &str| let_past(&here, name);
+        assert_eq!((past("on"), past("in"), past("past")), (false, false, true));
+        let (line, shown) = crops_said(&report);
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "3 carried, 1 of them drawn in to stay on the turned picture; \
+                 1 reaches past the picture's edge"
+            ),
+            "{report}"
+        );
+        assert_eq!(
+            shown.as_deref(),
+            Some(
+                "crops: 3 carried, 1 drawn in to stay on the turned picture; \
+                 1 reaches past the picture's edge"
+            )
+        );
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    /// A Transform with no crop over it, which Lightroom shows with the
+    /// blank it leaves in the frame, comes with Past the edge on:
+    /// counted as past the edge and not as a crop carried, the crops
+    /// line saying that alone.
+    #[test]
+    fn a_transform_with_no_crop_past_the_edge_is_counted_and_said() {
+        let (dir, here, report) = past_edge_shoot(
+            "past-edge-transform",
+            &[(
+                "turned",
+                "s = { Exposure2012 = 0.5, PerspectiveRotate = 5 }".into(),
+            )],
+        );
+        let w = report.written.as_ref().unwrap();
+        assert_eq!(
+            (w.crops, w.crops_drawn_in, w.crops_past_edge, w.transforms),
+            (0, 0, 1, 1),
+            "{report}"
+        );
+        assert!(w.crops_not_carried.is_empty(), "{report}");
+        assert!(let_past(&here, "turned"));
+        let (line, shown) = crops_said(&report);
+        assert_eq!(
+            line.as_deref(),
+            Some("1 reaches past the picture's edge"),
+            "{report}"
+        );
+        assert_eq!(
+            shown.as_deref(),
+            Some("crops: 1 reaches past the picture's edge")
+        );
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
     #[test]
     fn a_write_carries_the_crop_and_the_stack() {
         let s = cropped_shoot("crop");
@@ -5666,13 +6243,15 @@ pub(crate) mod tests {
     fn a_write_carries_an_upright_and_the_crop_drawn_over_it() {
         let s = cropped_shoot("upright");
         // The master under the Upright and its crop; the copy the same
-        // with the Aspect slider stretching it besides, further than a
-        // turn and tilts of ours come near.
+        // with the picture drawn out across to 2.6 times, further
+        // than the Stretch slider reaches.
         let upright = GUIDED_AND_CROPPED;
+        let past = upright.replace("\"0.982027449,", "\"2.600000000,");
+        assert_ne!(past, upright);
         let db = Connection::open(&s.catalog).unwrap();
         let set = "UPDATE Adobe_imageDevelopSettings SET text = ?2 WHERE image = ?1";
         let master = format!("s = {{ Exposure2012 = 0.5, PerspectiveScale = 100, {upright} }}");
-        let copy = format!("s = {{ Exposure2012 = -0.5, PerspectiveAspect = 100, {upright} }}");
+        let copy = format!("s = {{ Exposure2012 = -0.5, PerspectiveScale = 100, {past} }}");
         db.execute(set, rusqlite::params![100, master]).unwrap();
         db.execute(set, rusqlite::params![101, copy]).unwrap();
         drop(db);
@@ -5680,13 +6259,12 @@ pub(crate) mod tests {
         let dry = import(&s.catalog, &s.options).unwrap();
         assert_eq!((dry.transforms, dry.transforms_found), (1, 1), "{dry}");
         assert_eq!((dry.crops, dry.crops_found), (2, 2), "{dry}");
-        // The copy's Upright and its slider are named; the master's is
-        // not, being carried.
+        // The copy's Upright is named; the master's is not, being
+        // carried.
         assert_eq!(dry.not_carried.get("PerspectiveUpright"), Some(&1), "{dry}");
-        assert_eq!(dry.not_carried.get("PerspectiveAspect"), Some(&1), "{dry}");
         assert!(
             dry.to_string()
-                .contains("would be carried as the turn and the tilts nearest it"),
+                .contains("would be carried as a turn, tilts, a stretch, and a shear"),
             "{dry}"
         );
 
@@ -5696,34 +6274,43 @@ pub(crate) mod tests {
         assert_eq!(w.transforms, 1, "{report}");
         assert_eq!(
             w.transforms_not_carried,
-            BTreeMap::from([("its Transform is no turn and tilts of ours".to_string(), 1)]),
+            BTreeMap::from([(
+                "its Transform is past what the sliders reach".to_string(),
+                1
+            )]),
             "{report}"
         );
         assert!(
-            report.to_string().contains("1 carried as a turn and tilts"),
+            report
+                .to_string()
+                .contains("1 carried as a turn, tilts, a stretch, and a shear"),
             "{report}"
         );
 
         // The master's: turned and tilted a little, as the transform
-        // does, its crop a rectangle of that plane, on the picture.
+        // does, its crop a rectangle of that plane, on the picture. The
+        // stretch and the shear it also asks (-0.0016 percent and
+        // -0.026 degrees) move no corner of this frame, four pixels
+        // wide, by half a pixel, and are none.
         let frame = s.here.join("frame.tif");
         let side = Sidecar::load_as_file(&frame).unwrap().unwrap();
         let g = &side.current().geometry;
         let near = |a: f32, b: f32, by: f32| (a - b).abs() < by;
-        assert!(g.keystoned(), "{g:?}");
+        assert!(g.keystoned() && !g.skewed(), "{g:?}");
         assert!(
-            near(g.vertical, -0.438, 0.01) && near(g.horizontal, 0.622, 0.01),
+            near(g.vertical, -0.438, 0.001) && near(g.horizontal, 0.622, 0.001),
             "{g:?}"
         );
-        assert!(near(g.angle, 0.083, 0.01), "{g:?}");
+        assert!(near(g.angle, 0.080, 0.001), "{g:?}");
         let c = g.crop.unwrap();
         assert!(g.fits(&c, 4.0, 3.0), "{g:?}");
         assert!(near(c.x, 0.194, 0.002) && near(c.w, 0.611, 0.002), "{c:?}");
         assert!(near(c.y, 0.050, 0.002) && near(c.h, 0.916, 0.002), "{c:?}");
         assert_eq!(side.current().light.exposure, 0.5);
-        // The copy's: the crop laid as with no Upright, no tilt.
+        // The copy's: the crop laid as with no Upright, no tilt and no
+        // stretch.
         let g = &side.versions[0].line.current().geometry;
-        assert!(!g.keystoned() && g.angle == 0.0, "{g:?}");
+        assert!(!g.keystoned() && !g.skewed() && g.angle == 0.0, "{g:?}");
         let c = g.crop.unwrap();
         assert!(
             near(c.x, 0.185894, 1e-4) && near(c.w, 0.617564, 1e-4),
@@ -5779,12 +6366,34 @@ pub(crate) mod tests {
         let read = imported_edit(&frame, &carried, Some(&shape)).unwrap();
         assert!(read.edit.geometry.keystoned());
         assert!(!read.unmapped.iter().any(|n| n == "PerspectiveUpright"));
-        // Under an Aspect no turn and tilts come near: both named.
+        // An Aspect over it is a stretch, carried with it: neither
+        // named. The frame here is four pixels wide, where 20 percent
+        // moves no corner by half a pixel and is none, so the number
+        // is read off one of a size it shows on.
         let stretched = format!("s = {{ PerspectiveAspect = 100, {upright} }}");
         let read = imported_edit(&frame, &stretched, Some(&shape)).unwrap();
-        assert!(!read.edit.geometry.keystoned());
+        assert!(read.edit.geometry.keystoned());
+        assert!(!read.unmapped.iter().any(|n| n.starts_with("Perspective")));
+        let big = Shape {
+            size: Some((4000.0, 3000.0)),
+            ..shape.clone()
+        };
+        let stance = greycard_core::decode::Stance {
+            orientation: greycard_core::raw::Orientation::Normal,
+            size: Some((4000, 3000)),
+            mosaic: None,
+        };
+        let mut edit = Edit::default();
+        crop_and_transform_onto(&mut edit, Some(&stance), &stretched, &big, 0);
+        let g = &edit.geometry;
+        assert!(g.keystoned() && near(g.stretch, -20.0, 0.1), "{g:?}");
+        // One past the Stretch slider's end is not carried, and named.
+        let past = upright.replace("\"0.982027449,", "\"2.600000000,");
+        let past = format!("s = {{ PerspectiveScale = 100, {past} }}");
+        let read = imported_edit(&frame, &past, Some(&shape)).unwrap();
+        let g = &read.edit.geometry;
+        assert!(!g.keystoned() && !g.skewed(), "{g:?}");
         assert!(read.unmapped.iter().any(|n| n == "PerspectiveUpright"));
-        assert!(read.unmapped.iter().any(|n| n == "PerspectiveAspect"));
         // A tilt is by the focal length Lightroom has for the file, and
         // with none to go by it is not carried on a guess.
         let tilted = format!("s = {{ PerspectiveVertical = 10, {upright} }}");
@@ -5799,15 +6408,17 @@ pub(crate) mod tests {
         assert!(read.edit.geometry.keystoned());
         assert!(!read.unmapped.iter().any(|n| n.starts_with("Perspective")));
         // A Scale over the Upright is carried with it, neither named:
-        // the same turn and tilts, the crop the smaller by the scale.
+        // the same turn and perspective, the crop the smaller by the
+        // scale.
         let scaled = format!("s = {{ PerspectiveScale = 114, {upright} }}");
         let read = imported_edit(&frame, &scaled, Some(&shape)).unwrap();
         let g = &read.edit.geometry;
         assert!(
-            near(g.vertical, -0.438, 0.02) && near(g.angle, 0.083, 0.02),
+            near(g.vertical, -0.438, 0.001) && near(g.angle, 0.080, 0.001),
             "{g:?}"
         );
-        assert!(near(g.crop.unwrap().w, 0.611 / 1.14, 0.002), "{g:?}");
+        assert!(!g.skewed(), "{g:?}");
+        assert!(near(g.crop.unwrap().w, 0.6109 / 1.14, 0.0005), "{g:?}");
         assert!(!read.unmapped.iter().any(|n| n.starts_with("Perspective")));
         greycard_core::testing::remove_dir_retry(&s.dir);
     }
@@ -6207,6 +6818,142 @@ pub(crate) mod tests {
         greycard_core::testing::remove_dir_retry(&s.dir);
     }
 
+    /// Frame `i` of [`plain_shoot`] on the disk, under `here`.
+    fn plain_frame(here: &Path, i: i64) -> PathBuf {
+        let path = here.join("2026").join(format!("f{i:04}.CR3"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("not a raw, {i}")).unwrap();
+        path
+    }
+
+    /// A catalog at `catalog` of `n` frames, `2026/f0001.CR3` on, under
+    /// one root named `name` at `root_path` on the machine it came
+    /// from; the files of those `on_disk` keeps written under `here`.
+    fn plain_shoot(
+        catalog: &Path,
+        root_path: &str,
+        name: &str,
+        n: i64,
+        here: &Path,
+        on_disk: impl Fn(i64) -> bool,
+    ) {
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(here).unwrap();
+        let db = empty_catalog(catalog, "1504001");
+        db.execute(
+            "INSERT INTO AgLibraryRootFolder VALUES (1, 'r', ?1, ?2, NULL)",
+            rusqlite::params![root_path, name],
+        )
+        .unwrap();
+        db.execute_batch("INSERT INTO AgLibraryFolder VALUES (2, 'f', NULL, '2026/', 1);")
+            .unwrap();
+        for i in 1..=n {
+            db.execute(
+                "INSERT INTO AgLibraryFile VALUES (?1, 'a', ?2, 'CR3', 2)",
+                rusqlite::params![i, format!("f{i:04}")],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO Adobe_images VALUES (?1, 'i', ?2, NULL, NULL, 0.0, 0.0, '')",
+                rusqlite::params![1000 + i, i],
+            )
+            .unwrap();
+            if on_disk(i) {
+                plain_frame(here, i);
+            }
+        }
+    }
+
+    fn plain_options(dir: &Path) -> Options {
+        Options {
+            library: dir.join("library").join("library.sqlite"),
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn a_root_holding_its_catalog_is_found_above_it() {
+        // The catalog in a folder of its own inside the root, the
+        // pictures in dated folders beside that one.
+        let dir = scratch("lrcat-inside");
+        let root = dir.join("Work");
+        let catalog = root.join("Lightroom").join("Work.lrcat");
+        plain_shoot(&catalog, "D:/Work/", "Work", 40, &root, |_| true);
+        let options = plain_options(&dir);
+        let r = import(&catalog, &options).unwrap();
+        assert_eq!(r.roots[0].how, Found::BesideCatalog, "{r}");
+        assert_eq!(r.roots[0].local.as_deref(), Some(root.as_path()), "{r}");
+        assert!(r.roots[0].confirmed, "{r}");
+        assert_eq!(r.found, 40);
+        // Two folders down inside it.
+        let deeper = root.join("catalogs").join("Lightroom");
+        std::fs::create_dir_all(deeper.parent().unwrap()).unwrap();
+        std::fs::rename(catalog.parent().unwrap(), &deeper).unwrap();
+        let r = import(&deeper.join("Work.lrcat"), &options).unwrap();
+        assert_eq!(r.roots[0].how, Found::BesideCatalog, "{r}");
+        assert_eq!(r.roots[0].local.as_deref(), Some(root.as_path()), "{r}");
+        assert!(r.roots[0].confirmed, "{r}");
+        assert_eq!(r.found, 40);
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    #[test]
+    fn a_folder_of_the_root_s_name_above_the_catalog_without_its_files_is_not_taken() {
+        let dir = scratch("lrcat-inside-not");
+        let above = dir.join("Work");
+        let catalog = above.join("Lightroom").join("Work.lrcat");
+        plain_shoot(&catalog, "D:/Work/", "Work", 40, &above, |_| false);
+        let options = plain_options(&dir);
+        let r = import(&catalog, &options).unwrap();
+        assert!(r.roots[0].local.is_none(), "{r}");
+        assert_eq!(r.roots[0].how, Found::Not, "{r}");
+        assert!(!r.roots[0].confirmed);
+        assert!(r.roots[0].near_miss.is_none(), "{r}");
+        assert_eq!(r.found, 0);
+        // A few of its names there: said as the nearest, not taken.
+        for i in 1..=5 {
+            plain_frame(&above, i);
+        }
+        let r = import(&catalog, &options).unwrap();
+        assert!(r.roots[0].local.is_none(), "{r}");
+        assert!(!r.roots[0].confirmed);
+        let miss = r.roots[0].near_miss.as_ref().unwrap();
+        assert_eq!(miss.dir, above);
+        assert!(miss.there > 0 && miss.there < miss.looked_for, "{miss:?}");
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    #[test]
+    fn a_root_where_the_catalog_says_is_taken_though_its_first_frames_are_gone() {
+        // The root at the path the catalog names, its first shoot moved
+        // away and the rest there.
+        let dir = scratch("lrcat-early-gone");
+        let here = dir.join("disk").join("Work");
+        let catalog = dir.join("catalogs").join("Work.lrcat");
+        let said = format!("{}/", here.display());
+        plain_shoot(&catalog, &said, "Work", 40, &here, |i| i > 5);
+        let options = plain_options(&dir);
+        let r = import(&catalog, &options).unwrap();
+        assert_eq!(r.roots[0].how, Found::AsCatalogSays, "{r}");
+        assert_eq!(r.roots[0].local.as_deref(), Some(here.as_path()), "{r}");
+        assert!(r.roots[0].confirmed, "{r}");
+        assert_eq!((r.found, r.missing), (35, 5), "{r}");
+        // Given by its name, alike.
+        let given = Options {
+            roots: vec![("Work".into(), here.clone())],
+            ..options.clone()
+        };
+        let r = import(&catalog, &given).unwrap();
+        assert_eq!(r.roots[0].how, Found::Given, "{r}");
+        assert!(r.roots[0].confirmed, "{r}");
+        // None of its files there: refused.
+        greycard_core::testing::remove_dir_retry(&here.join("2026"));
+        let r = import(&catalog, &options).unwrap();
+        assert!(!r.roots[0].confirmed, "{r}");
+        assert_eq!(r.found, 0);
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
     #[test]
     fn a_turn_in_lightroom_is_carried_on_every_frame_and_a_flip_is_counted() {
         let s = cropped_shoot("turns");
@@ -6330,6 +7077,102 @@ pub(crate) mod tests {
         let read = import_until(&s.catalog, &s.options, &mut |_| heard += 1, &stop);
         assert!(matches!(read, Err(ImportError::Stopped)), "{read:?}");
         assert_eq!(heard, 0);
+        greycard_core::testing::remove_dir_retry(&s.dir);
+    }
+
+    /// Files under `dir` named as a save's temporary is (`.~NAME.*`, or
+    /// `.NAME.*` as an older save named it): none once a write is done.
+    fn temporaries(dir: &Path) -> Vec<PathBuf> {
+        tree(dir)
+            .into_keys()
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            })
+            .collect()
+    }
+
+    /// A stop set once the write has begun is not heeded: the write goes
+    /// to its end, every frame's sidecar whole and as a write never told
+    /// to stop leaves it, no temporary left, and a write again over it
+    /// changes no sidecar and fails none.
+    #[test]
+    fn a_stop_during_the_write_leaves_every_frame_whole() {
+        let s = many_shoot("stop-writing", 12);
+        let before = tree(&s.dir);
+        let never = AtomicBool::new(false);
+        import_until(&s.catalog, &writing(&s), &mut |_| {}, &never).unwrap();
+        let unstopped = sidecars_under(&s);
+        assert!(!unstopped.is_empty());
+        put_back(&s.dir, &before);
+        let stop = AtomicBool::new(false);
+        let mut told = false;
+        let report = import_until(
+            &s.catalog,
+            &writing(&s),
+            &mut |p| {
+                if matches!(p, Progress::Writing { done: 1, .. }) {
+                    stop.store(true, Ordering::Relaxed);
+                    told = true;
+                }
+            },
+            &stop,
+        )
+        .unwrap();
+        assert!(told, "stopped partway through the write");
+        let w = report.written.as_ref().unwrap();
+        assert!(w.failed.is_empty(), "{report}");
+        assert_eq!(sidecars_under(&s), unstopped, "{report}");
+        assert_eq!(temporaries(&s.dir), Vec::<PathBuf>::new());
+        let written: BTreeMap<_, _> = tree(&s.here)
+            .into_iter()
+            .filter(|(p, _)| p.extension().is_some_and(|x| x == "gcd"))
+            .collect();
+        assert!(!written.is_empty());
+        let again = import_until(&s.catalog, &writing(&s), &mut |_| {}, &never).unwrap();
+        assert!(again.written.as_ref().unwrap().failed.is_empty(), "{again}");
+        let rewritten: BTreeMap<_, _> = tree(&s.here)
+            .into_iter()
+            .filter(|(p, _)| p.extension().is_some_and(|x| x == "gcd"))
+            .collect();
+        assert_eq!(rewritten, written, "no sidecar changed by the write again");
+        assert_eq!(temporaries(&s.dir), Vec::<PathBuf>::new());
+        greycard_core::testing::remove_dir_retry(&s.dir);
+    }
+
+    /// A raw there when the look was made and gone by its write fails by
+    /// name: no sidecar laid beside where it was, and the frames around
+    /// it written.
+    #[test]
+    fn a_raw_gone_between_the_look_and_the_write_fails_by_name() {
+        let s = many_shoot("gone-since", 6);
+        let never = AtomicBool::new(false);
+        let (dry, look) = import_from(&s.catalog, &s.options, None, &mut |_| {}, &never).unwrap();
+        assert!(look.whole(), "{dry}");
+        let raw = s.here.join("f0002.dng");
+        std::fs::remove_file(&raw).unwrap();
+        let (report, _) =
+            import_from(&s.catalog, &writing(&s), Some(look), &mut |_| {}, &never).unwrap();
+        let w = report.written.as_ref().unwrap();
+        assert_eq!(
+            w.failed.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            [&raw],
+            "{report}"
+        );
+        assert!(
+            report.to_string().contains(&format!("{}:", raw.display())),
+            "{report}"
+        );
+        assert_eq!(Sidecar::find(&raw), None);
+        let stray: Vec<PathBuf> = tree(&s.dir)
+            .into_keys()
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains("f0002"))
+            })
+            .collect();
+        assert_eq!(stray, Vec::<PathBuf>::new(), "{report}");
+        assert!(w.sidecars > 0, "{report}");
         greycard_core::testing::remove_dir_retry(&s.dir);
     }
 
@@ -6718,6 +7561,94 @@ pub(crate) mod tests {
         greycard_core::testing::remove_dir_retry(&s.dir);
     }
 
+    /// A write given the dry run's look reports what one that looks
+    /// for itself does, and a dry run given it reports the dry run's
+    /// own: the look carries everything the disk was asked.
+    #[test]
+    fn a_write_on_the_dry_run_s_look_does_what_one_looking_itself_does() {
+        // Six: the seventh frame is not on the disk, and the look whole.
+        let s = many_shoot("look", 6);
+        let before = tree(&s.dir);
+        let never = AtomicBool::new(false);
+        let (dry, look) = import_from(&s.catalog, &s.options, None, &mut |_| {}, &never).unwrap();
+        assert!(look.whole(), "{dry}");
+        let (again, look) =
+            import_from(&s.catalog, &s.options, Some(look), &mut |_| {}, &never).unwrap();
+        assert_eq!(again, dry);
+        let own = import(&s.catalog, &writing(&s)).unwrap();
+        let after = tree(&s.dir);
+        put_back(&s.dir, &before);
+        let mut heard = Vec::new();
+        let (given, _) = import_from(
+            &s.catalog,
+            &writing(&s),
+            Some(look),
+            &mut |p| heard.push(p),
+            &never,
+        )
+        .unwrap();
+        assert!(
+            !heard
+                .iter()
+                .any(|p| matches!(p, Progress::Mapping { .. } | Progress::Looking { .. })),
+            "nothing looked for again: {heard:?}"
+        );
+        assert_eq!(given.to_string(), own.to_string());
+        // The same sidecars; a collection's file is named by an id made
+        // anew at each write.
+        let sidecars = |tree: &BTreeMap<PathBuf, Vec<u8>>| {
+            tree.keys()
+                .filter(|p| p.starts_with(&s.here))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sidecars(&tree(&s.dir)), sidecars(&after));
+        greycard_core::testing::remove_dir_retry(&s.dir);
+    }
+
+    /// A sidecar the look saw as Lightroom's alone, which an import
+    /// replaces unforced, and edited since (a sheet's look may be a
+    /// while old by its write) is left alone by a write on that look:
+    /// the step of the user's own kept, nothing of the catalog's laid
+    /// over it.
+    #[test]
+    fn a_sidecar_edited_between_the_look_and_the_write_is_left_alone() {
+        let s = many_shoot("edited-since", 6);
+        let never = AtomicBool::new(false);
+        import(&s.catalog, &writing(&s)).unwrap();
+        // Developed in Lightroom, with no copy: Lightroom's alone now.
+        let raw = s.here.join("f0002.dng");
+        let mut mine = Sidecar::load_as_file(&raw).unwrap().unwrap();
+        assert!(lightroom_only(&mine));
+        let (dry, look) = import_from(&s.catalog, &s.options, None, &mut |_| {}, &never).unwrap();
+        assert!(look.whole(), "{dry}");
+        let mut edit = mine.current().clone();
+        edit.light.exposure = 0.3;
+        assert!(mine.record(edit));
+        mine.save(&raw).unwrap();
+        let at = Sidecar::find(&raw).unwrap();
+        let edited = std::fs::read(&at).unwrap();
+        let mut heard = Vec::new();
+        let (report, _) = import_from(
+            &s.catalog,
+            &writing(&s),
+            Some(look),
+            &mut |p| heard.push(p),
+            &never,
+        )
+        .unwrap();
+        assert!(
+            !heard.iter().any(|p| matches!(p, Progress::Looking { .. })),
+            "written on the look given: {heard:?}"
+        );
+        let w = report.written.as_ref().unwrap();
+        assert!(w.failed.is_empty(), "{report}");
+        assert_eq!(std::fs::read(&at).unwrap(), edited, "{report}");
+        let kept = Sidecar::load_as_file(&raw).unwrap().unwrap();
+        assert_eq!(kept.current().light.exposure, 0.3);
+        greycard_core::testing::remove_dir_retry(&s.dir);
+    }
+
     #[test]
     fn relative_paths_stay_under_root_and_handle_backslashes_and_missing_slash() {
         let dir = scratch("lrcat-rel-paths");
@@ -6898,5 +7829,53 @@ pub(crate) mod tests {
             "2026\\harbor/IMG.CR3"
         );
         assert_eq!(join_relative("2026/harbor".into(), String::new()), "");
+    }
+
+    /// The URI the catalog open builds really opens its database with
+    /// the bundled SQLite: a catalog made, closed, and read again
+    /// through `immutable_uri` with the same flags the open uses,
+    /// with no `-wal` or `-shm` made beside it.
+    #[test]
+    fn an_immutable_uri_opens_its_database() {
+        let dir = scratch("lrcat-immutable-uri");
+        let path = dir.join("lr.lrcat");
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute(
+                "CREATE TABLE Adobe_variablesTable (name TEXT, value TEXT)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO Adobe_variablesTable VALUES ('Adobe_DBVersion', '6.0')",
+                [],
+            )
+            .unwrap();
+        }
+        let uri = immutable_uri(&path);
+        assert!(
+            uri.starts_with("file://"),
+            "a file: URI, not a plain path: {uri}"
+        );
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let db = rusqlite::Connection::open_with_flags(&uri, flags)
+            .unwrap_or_else(|e| panic!("the URI did not open its database ({uri}): {e}"));
+        let version: String = db
+            .query_row(
+                "SELECT value FROM Adobe_variablesTable WHERE name = 'Adobe_DBVersion'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "6.0");
+        drop(db);
+        assert!(!dir.join("lr.lrcat-wal").exists(), "no journal beside it");
+        assert!(
+            !dir.join("lr.lrcat-shm").exists(),
+            "no shared memory beside it"
+        );
+        greycard_core::testing::remove_dir_retry(&dir);
     }
 }

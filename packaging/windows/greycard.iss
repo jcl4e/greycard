@@ -74,9 +74,11 @@ VersionInfoCopyright=Copyright © Jess Olmstead. GPL-3.0.
 ; and the HKLM side of the Path, not a rewrite.
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\greycard
-; install.ps1 asks nothing; /DIR= on the setup's command line is the
-; installer's GREYCARD_PREFIX.
-DisableDirPage=yes
+; The folder is asked on a first install, so greycard can go on
+; another drive (issue 451); an upgrade keeps the folder it found and
+; asks nothing. /DIR= on the setup's command line is the installer's
+; GREYCARD_PREFIX. Everything below is written against {app}.
+DisableDirPage=auto
 DisableProgramGroupPage=yes
 
 ArchitecturesAllowed={#Arch}
@@ -180,6 +182,7 @@ Root: HKCU; Subkey: "Software\Classes\.rw2\OpenWithProgids"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\.pef\OpenWithProgids"; ValueType: string; ValueName: "greycard.photo"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.3fr\OpenWithProgids"; ValueType: string; ValueName: "greycard.photo"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.srw\OpenWithProgids"; ValueType: string; ValueName: "greycard.photo"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\.crw\OpenWithProgids"; ValueType: string; ValueName: "greycard.photo"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.ori\OpenWithProgids"; ValueType: string; ValueName: "greycard.photo"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [Run]

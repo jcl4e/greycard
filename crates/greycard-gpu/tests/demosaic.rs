@@ -131,13 +131,22 @@ const STEP: f32 = 0.05;
 /// The share of values that may step past the rounding's tolerance.
 const STEPPED: f64 = 1e-3;
 
+/// How many values one tipped decision may step: RCD's later passes
+/// read the greens and ratios of a 5×5 neighborhood, so a decision
+/// that tipped moves the pixels around it too, in each channel. On a
+/// small frame that is more than [`STEPPED`]'s share, so the budget is
+/// never under one decision's reach. (An RX 9070 XT tips one at the
+/// middle of the 64×48 GRBG frame, stepping 13 values in a 5×5 patch.)
+const ONE_DECISION: usize = 5 * 5 * 3;
+
 /// Whether the GPU's result is the reference's under `tolerance`, with
 /// the steps a tipped decision may make; says why not.
 fn holds(cpu: &[f32], gpu: &[f32], w: usize, tolerance: f32, what: &str) {
     let (worst, at, over) = apart(cpu, gpu, w, tolerance);
     println!("{what}: largest {worst:e} at {at:?}, {over} past {tolerance:e}");
+    let budget = (cpu.len() as f64 * STEPPED).max(ONE_DECISION as f64);
     assert!(
-        worst <= STEP && (over as f64) <= cpu.len() as f64 * STEPPED,
+        worst <= STEP && (over as f64) <= budget,
         "{what}: {over} values past {tolerance:e}, the largest {worst} at {at:?}"
     );
 }
@@ -762,6 +771,50 @@ fn timing() {
                 (back / 3) >> 20,
                 cpu_time.as_secs_f64() * 1e3,
             );
+        }
+    }
+}
+
+/// Pipelines the device will not build (seven storage buffers in a
+/// stage where it takes six, a limit only the demosaics pass) are a
+/// device error the first run, for the caller to say once, and a
+/// decline after, so the caller does not take each frame for a fault
+/// of the device. RCD and AMaZE are built apart, and each says so once.
+#[test]
+fn pipelines_that_will_not_build_decline_after_the_first_run() {
+    use greycard_gpu::wgpu;
+    let Some(adapter) =
+        pollster::block_on(greycard_gpu::instance().request_adapter(&Default::default())).ok()
+    else {
+        context();
+        return;
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("demosaic build test"),
+        required_limits: wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 6,
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+    .expect("a device");
+    let ctx = Context::from_device(&device, &queue).expect("a context, the demosaics aside");
+    let (w, h) = (64, 48);
+    let cfa = pattern("RGGB");
+    let samples = mosaic(w, h, &cfa, 0.0, 7);
+    type Run<'a> = &'a dyn Fn() -> Result<Vec<f32>, Error>;
+    let rcd = || ctx.demosaic_rcd(&samples, w, h, &cfa);
+    let amaze = || ctx.demosaic_amaze(&samples, w, h, &cfa);
+    for (name, run) in [("RCD", &rcd as Run), ("AMaZE", &amaze)] {
+        match run() {
+            Err(Error::Gpu { .. }) => {}
+            other => panic!("{name}'s first run: {:?}", other.map(|v| v.len())),
+        }
+        for _ in 0..2 {
+            match run() {
+                Err(Error::Unsupported(why)) => assert!(why.contains("before"), "{why}"),
+                other => panic!("{name}'s run after: {:?}", other.map(|v| v.len())),
+            }
         }
     }
 }

@@ -11,8 +11,8 @@ soft proof profiles, and the export's format and color space. A
 change in either place shows in both. This chapter lists each choice
 in the order the sheet shows it, then where greycard keeps its files.
 
-Open it with **Settings...** at the bottom of the left panel, or press
-**Ctrl+,**. Close it with **Done**, Esc or a click outside. A number
+Open it with **Settings** at the bottom of the left strip, or press
+**Ctrl+,**. Close it with **Done**, Esc, or a click outside. A number
 you typed is taken when you press Enter or close the sheet; anything
 but a whole number puts the field back as it was.
 
@@ -87,16 +87,38 @@ Off by default: past 100% the picture is magnified smoothly. On, each
 pixel shows as a crisp block at whole zooms (200%, 300%, 400%), as an
 export writes it. See [Develop](develop.md).
 
+#### Keep the zoom between frames
+
+Off by default: in Develop each frame you move to opens fitted, and
+Cull's loupe on the camera's JPEGs keeps the zoom, centering a frame of
+another size. On, moving to another frame keeps the zoom in Develop and
+in Cull, on either picture: fit stays fit, and 1:1 stays 1:1. The view
+lands on the same spot of the next frame, say 30% across and 60% down,
+so a burst shows the same detail, and a frame where you zoomed or
+panned yourself earlier in the session comes back where you left it.
+Cull's compare of 2 or 4 frames is not affected. See
+[Develop](develop.md) and [Culling](culling.md).
+
 #### One section open at a time
 
 Off by default. On, opening a section of the develop panel folds every
 other section of its tab, so the one you are working in has the room.
-The Develop, Crop, Masks, Retouch, and Cull tabs each fold their own,
-but a section on both Develop and Masks (Light, Color, Curves, Mixer,
-Grading, Tint, and Detail) is folded or open on both at once. The left
+The Develop, Crop, Masks, Retouch, and Effects tabs and Library's right
+panel each fold their own, but a section on both Develop and Masks
+(Light, Color, Curves, Mixer, Grading, Tint, and Detail), or on both
+Effects and Masks (Grain), is folded or open on both at once. The left
 pane's sections are not touched. Turning it on folds nothing until the
 next section opens. A section you open by its title is scrolled into
 view as the others fold: all of it if it fits, else from its title.
+
+#### Hide panel arrows until hovered
+
+Off by default. Each panel has a small arrow on the edge of the
+picture that puts it away or brings it back. On, the arrows are hidden
+until the pointer is over them, whether their panels are showing or
+put away, as all three are after **Tab**. Move the pointer to the
+middle of an edge to find its arrow; **F6**, **F7**, **F8**, and
+**Tab** work as before.
 
 #### Reset section order
 
@@ -137,16 +159,15 @@ does from the folder tree when it is a root or under one: its folders
 as tiles, or everything under it with **With subfolders** on. Under no
 root, the last folder opens.
 
-**Start view**, the row under it, picks the view: **Loupe** (default),
-one frame, or **Library**, the grid. A file you open greycard with
-opens in the Loupe whatever this says.
+greycard opens where you left off: Library's grid, Library's Loupe,
+or Develop. A file you open greycard with opens in Develop.
 
 ### Show the filter bar
 
-On by default. Turn it off and the filter bar leaves the grid's header
-and the Cull tab, and the grid takes its room. A filter you set stays
+On by default. Turn it off and the filter bar leaves Library's
+toolbar, and the grid or the frame takes its room. A filter you set stays
 on, so the grid may show fewer frames than the folder holds; turn the
-bar back on to see or clear it. **Sort** moves to the grid's top row
+bar back on to see or clear it. **Sort** moves into the toolbar's row
 while the bar is off.
 
 ### Cell size
@@ -163,6 +184,28 @@ shows that size; the row keeps the one you set.
 On by default. Turn it off and **Ctrl+wheel** scrolls the grid and the
 lightbox as the wheel alone does, never resizing them. **+** and **−**
 still resize.
+
+### Double-click opens
+
+Where a double-click on a frame in the grid opens it:
+**Loupe**, the default, or **Develop**. With **Alt** (**Option** on a
+Mac) held, a double-click opens it in the other one.
+
+### Back to Library
+
+Which view Library shows when you come back to it from Develop:
+**Last view**, the default, is the grid, Loupe, Compare, or lightbox
+you left it in. **Grid** always opens the grid.
+
+### Culling
+
+#### Move on after a rating, flag, or label
+
+Off by default. On, a rating, flag, or label key steps to the next
+frame in Library's grid, Loupe, and Compare, while one frame is
+selected; not in Develop. The same switch is at the
+foot of **VIEW** in the Loupe and Compare. See
+[Move on](culling.md#move-on).
 
 ### Sidecars
 
@@ -196,7 +239,9 @@ Off by default. Turn it on to share ratings, labels and keywords with
 Lightroom or darktable: greycard then also writes a standard `.xmp`
 beside each raw. An `.xmp` that is already there is read either way.
 
-Picks and rejects have no XMP field, so they stay in the `.gcd`.
+Picks and rejects have no standard XMP field. greycard writes them
+in a field of its own, which other programs do not read, and a reject
+with no stars also as a rating of -1.
 
 ### RAW+JPEG
 
@@ -314,6 +359,32 @@ line](export.md#from-the-command-line).
 
 ## Models
 
+**Folder** shows where the models are kept: the cache folder by
+default (see
+[Where greycard keeps its files](#where-greycard-keeps-its-files)),
+which is on the system drive. The models take several GB, so on a
+small system drive pick another with **Choose...**; **Use default**
+goes back to the cache folder. If the old folder holds models,
+greycard asks **Move the models there?** **Move** copies each model's
+files, checks them, and only once all of them are there deletes the
+old copies. A model file the new folder already has at the same size
+is kept, one of another size is replaced, and the two small records
+greycard keeps beside the models are merged. Nothing else in either folder is touched. If any file fails to
+copy, nothing is deleted and the models stay where they were. On
+Windows an old copy still in use cannot be deleted: it stays in the
+old folder, to delete by hand once greycard is closed.
+**Leave them** uses the new folder and leaves the old one as it is.
+The change takes effect at once, and the command line uses the same
+folder. Neither button works while a download or a move runs. A
+folder that is the current one under another path, or inside it, or
+holding it, is not taken.
+
+greycard leaves a small `.greycard-models` file in a folder you
+choose. If the chosen folder cannot be found, say on a drive that is
+unplugged, the line says **Cannot find** it and every model shows as
+not downloaded until it is back. greycard never makes the folder
+itself, and never falls back to the cache folder.
+
 Every model greycard knows, under what it is for (**MASKS**,
 **REMOVE**, **DENOISE**), with its license, its size, and where it
 stands: in the store, downloading, or skipped, with why. **Download all**
@@ -324,10 +395,12 @@ generative remove is skipped; of the Subject model's two copies, only
 the one this computer uses comes. Where the AI features are off until
 ONNX Runtime for the CPU is downloaded, Download all takes it first.
 If one download fails, its line says why and the rest go on. Each
-model's full license is written beside it in the store. A download
+download is also a job on the jobs list at the right of the top bar
+from the moment it is asked for, by percent once it starts coming.
+Each model's full license is written beside it in the store. A download
 cannot be stopped once it has started. On a Mac, Download all also
 prepares Core ML for Sky and the denoiser, so their first use is as
-quick as the next.
+quick as the next, and brings the Depth model's Core ML file.
 
 ## Keys
 
@@ -337,8 +410,9 @@ action's key, then press the new one. See
 
 ## About
 
-Under **UPDATES** the version you are running and the check for a
-newer one, then the folders greycard keeps its files in (see
+Under **UPDATES** the version you are running, **Support greycard**,
+and the check for a newer one, then the folders greycard keeps its
+files in (see
 [Where greycard keeps its files](#where-greycard-keeps-its-files)).
 
 ### Updates
@@ -353,6 +427,11 @@ downloaded or installed.
 Turn the switch off to stop the check. **Check now** checks at once,
 whether the switch is on or off.
 
+#### Support greycard
+
+Beside the version, **Support greycard** opens greycard's Ko-fi page
+in your browser, where you can leave a tip.
+
 ## Not on this sheet
 
 Some choices live where you use them, and are remembered from one
@@ -364,7 +443,8 @@ session to the next:
   exports go to ([Exporting](export.md))
 - how many frames go across the lightbox
   ([Culling](culling.md#the-lightbox))
-- the Loupe's mode, Cull or Develop, and Cull's **Picture** switch
+- whether the window closed on Library's grid, and the **Picture**
+  switch in the Loupe's **VIEW** section
   ([Culling mode](culling.md#culling-mode))
 - the grid's sort order, for each kind of view
   ([Sort order](library.md#sort-order))
@@ -384,7 +464,7 @@ greycard makes it again, and downloads models again when needed.
 | Looks (fitted ones in `fitted`) | `~/.local/share/greycard/looks` | `~/Library/Application Support/greycard/looks` | `%APPDATA%\greycard\looks` |
 | Camera profiles (`.dcp`) | `~/.local/share/greycard/profiles` | `~/Library/Application Support/greycard/profiles` | `%APPDATA%\greycard\profiles` |
 | Thumbnails and local previews (cache) | `~/.cache/greycard/thumbs` | `~/Library/Caches/greycard/thumbs` | `%LOCALAPPDATA%\greycard\thumbs` |
-| Downloaded models (cache) | `~/.cache/greycard/models` | `~/Library/Caches/greycard/models` | `%LOCALAPPDATA%\greycard\models` |
+| Downloaded models (cache, or the folder chosen under [Models](#models)) | `~/.cache/greycard/models` | `~/Library/Caches/greycard/models` | `%LOCALAPPDATA%\greycard\models` |
 | Saved masks and denoiser results (cache) | `~/.cache/greycard/masks`, `~/.cache/greycard/denoise` | `~/Library/Caches/greycard/masks`, `.../denoise` | `%LOCALAPPDATA%\greycard\masks`, `...\denoise` |
 | Lens database (cache) | `~/.cache/greycard/lensfun` | `~/Library/Caches/greycard/lensfun` | `%LOCALAPPDATA%\greycard\lensfun` |
 | Logs | `~/.local/state/greycard` | `~/Library/Logs/greycard` | `%LOCALAPPDATA%\greycard\logs` |
@@ -415,4 +495,15 @@ On Linux, and on any system where they are set, the standard
 `XDG_STATE_HOME` variables move these folders.
 
 `GREYCARD_MODELS_CPU=1` runs the learned models on the CPU alone,
-without the generative remove; the picture itself keeps the GPU.
+without the generative remove; the picture itself keeps the GPU. Set
+it when starting greycard, for a GPU too slow for the masks and the
+denoiser.
+
+`GREYCARD_SHADER_VARIANTS=off` draws the picture through one general
+shader rather than the quicker ones built for each kind of edit. Set
+it to tell whether those are behind a freeze or a crash on your
+graphics driver.
+
+On Linux under Wayland, `WGPU_BACKEND=gl` in the environment is set
+aside for the run, since the window cannot start on it there, and the
+log says so. Other values, and other systems, are left alone.

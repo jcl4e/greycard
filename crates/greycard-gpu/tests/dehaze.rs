@@ -492,7 +492,7 @@ fn the_viewport_texture_holds_the_picture_with_alpha_zero() {
         .expect("a model");
     let (full, full_stats) = ctx.dehaze(&uploaded, &model).expect("runs");
     let full = ctx.download(&full).expect("reads back");
-    let out = ctx.viewport_texture(300, 200);
+    let out = ctx.viewport_texture(300, 200).expect("a viewport texture");
     let stats = ctx
         .dehaze_to_viewport(&uploaded, &model, &out)
         .expect("runs");
@@ -548,7 +548,7 @@ fn a_device_error_is_an_error_not_a_panic() {
         .expect_err("a texture without storage usage is refused");
     println!("caught: {err}");
     assert!(matches!(err, greycard_gpu::Error::Gpu { .. }), "{err}");
-    let small = ctx.viewport_texture(10, 10);
+    let small = ctx.viewport_texture(10, 10).expect("a viewport texture");
     let err = ctx
         .dehaze_to_viewport(&uploaded, &model, &small)
         .expect_err("a texture of another size is refused");
@@ -559,7 +559,7 @@ fn a_device_error_is_an_error_not_a_panic() {
         .err()
         .expect("a model of another size is refused");
     assert!(matches!(err, greycard_gpu::Error::Unsupported(_)), "{err}");
-    let right = ctx.viewport_texture(96, 64);
+    let right = ctx.viewport_texture(96, 64).expect("a viewport texture");
     ctx.dehaze_to_viewport(&uploaded, &model, &right)
         .expect("the context works after a caught error");
 }
@@ -835,4 +835,86 @@ fn the_gpu_dehaze_is_the_reference_over_random_settings() {
          the airlight {:.3e} and the mean transmission {:.3e} at most",
         drift.0, drift.1
     );
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// The dehaze's dispatches cut into bands of one row of workgroups,
+/// each its own submission, give the picture and the stats of the
+/// dispatches left whole to the bit: at factor one and at two, the
+/// block sums over more than one row of workgroups.
+#[test]
+fn banded_dispatches_are_the_whole_to_the_bit() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    for (w, h) in [(256, 160), (1601, 801)] {
+        let image = hazy(w, h, [0.95, 0.85, 0.70], 3);
+        let options = DehazeOptions { amount: 0.7 };
+        let run = |rows: u32| {
+            ctx.dehaze_rows_a_submission(Some(rows));
+            let _ = ctx.take_dehaze_run();
+            let mut out = image.clone();
+            let stats = ctx.dehaze_image(&mut out, &options).expect("runs");
+            ctx.dehaze_rows_a_submission(None);
+            (out, format!("{stats:?}"), ctx.take_dehaze_run().submits)
+        };
+        let (whole, whole_stats, whole_submits) = run(u32::MAX);
+        let (banded, stats, submits) = run(1);
+        assert!(
+            submits > whole_submits,
+            "{w}x{h}: {submits} against {whole_submits}"
+        );
+        assert_eq!(stats, whole_stats, "{w}x{h}: the stats");
+        assert_eq!(
+            bits(&banded.data),
+            bits(&whole.data),
+            "{w}x{h}: the picture"
+        );
+    }
+}
+
+/// What pacing costs a fast card: a 6000 by 4000 frame, four times in
+/// one context with pacing as shipped (its rates start cold) and four
+/// in a fresh one with every dispatch whole, each run's wall time (with
+/// the read back), submissions, and waits printed. The fit between the halves is the CPU's in both. Run on the
+/// card: `cargo test --release -p greycard-gpu --test dehaze pacing_cost
+/// -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn pacing_cost() {
+    let image = hazy(6000, 4000, [0.95, 0.85, 0.70], 9);
+    let options = DehazeOptions { amount: 0.7 };
+    for (mode, forced) in [("paced", None), ("whole", Some(u32::MAX))] {
+        let Some(ctx) = context() else {
+            return;
+        };
+        ctx.dehaze_rows_a_submission(forced);
+        let uploaded = ctx.upload(&image).expect("uploads");
+        ctx.device()
+            .poll(greycard_gpu::wgpu::PollType::wait_indefinitely())
+            .expect("the upload lands");
+        let _ = ctx.take_dehaze_run();
+        for round in 0..4 {
+            let t = std::time::Instant::now();
+            let model = ctx
+                .dehaze_reduced(&uploaded)
+                .expect("sums")
+                .model(&options)
+                .expect("a model");
+            let (out, _) = ctx.dehaze(&uploaded, &model).expect("runs");
+            let _ = ctx.download(&out).expect("reads back");
+            let run = ctx.take_dehaze_run();
+            println!(
+                "{} {mode} run {round}: {:.0} ms, {} submissions, {} waits, the longest {:.0} ms",
+                ctx.name(),
+                t.elapsed().as_secs_f64() * 1e3,
+                run.submits,
+                run.waits,
+                run.longest.as_secs_f64() * 1e3
+            );
+        }
+    }
 }

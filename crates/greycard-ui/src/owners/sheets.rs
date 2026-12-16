@@ -43,6 +43,13 @@ pub(crate) struct Sheets {
     /// no sidecar of those frames is written meanwhile
     /// (`panel::delete::held`).
     pub(crate) deleting: Option<std::collections::HashSet<PathBuf>>,
+    /// A move-to-folder job is out on its thread, with the frames it
+    /// is moving, any frames edited while it ran, and its cancel/progress
+    /// state: another move or delete is refused until it lands, and edits
+    /// to moving frames are flushed at their new paths when it lands.
+    pub(crate) moving: Option<panel::move_frames::InFlight>,
+    /// A cross-drive drag-and-drop waiting on the confirmation sheet.
+    pub(crate) move_confirm: Option<panel::move_frames::PendingConfirm>,
     /// What the sheet offers to fetch, and whether something is coming.
     pub(crate) fetch: Option<Fetch>,
     pub(crate) fetching: bool,
@@ -73,9 +80,18 @@ pub(crate) struct Sheets {
     /// has been made this launch.
     pub(crate) lenses_declined: bool,
     pub(crate) lenses_asked: bool,
+    /// The LENS panel's Download was pressed while another offer or
+    /// download held the sheet: the lens offer opens once it is free
+    /// (`panel::models::pump`). One flag, not a queue of presses.
+    pub(crate) lenses_wanted: bool,
+    /// Looks again for the sheet to be free while another sheet, one
+    /// no download answers for, holds the lens offer back.
+    pub(crate) lenses_retry: slint::Timer,
     /// The fetch of every model at once: what waits, what is coming,
     /// what failed, and the offer made once (`panel::models`).
     pub(crate) models: panel::models::FetchAll,
+    /// The film data's download (`panel::film_data`).
+    pub(crate) film: panel::film_data::FilmFetch,
     /// The save sheet's checks of sections, parts and masks, and the
     /// rows the sheet shows of them (`carry`).
     pub(crate) preset_checks: carry::Checks,

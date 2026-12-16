@@ -27,20 +27,30 @@ impl Ai {
         let read = read_slot(&path, size, window, dims, |stored| {
             prints_agree(stored, print, PRINT_TOLERANCE, Compare::Every)
         });
-        let Some((engine, stored, data)) = read else {
+        let Some(((engine, lesser), stored, data)) = read else {
             return false;
         };
+        let hidden = self.hidden_key(window, size);
+        let made = (patch.clone(), window, hidden, stored, engine, lesser, data);
+        // LaMa's fill of a removal past the remove's old size cap: the
+        // remove makes it where it can hold it here, and its fill takes
+        // the slot; LaMa's is shown meanwhile ([`Ai::stand_in`]), and
+        // served if the card is short of the remove when asked.
+        if engine == Engine::Lama && self.remove_runs_here(patch, window) {
+            tracing::info!(
+                "fill {}: the fill cache's was LaMa's, made past the remove's old size cap; the remove makes it now",
+                patch.name()
+            );
+            self.superseded.insert((patch.id, patch.seed), made);
+            return false;
+        }
         tracing::info!(
             "fill {}: read from the fill cache, {}x{} made by {engine:?}",
             patch.name(),
             region.width,
             region.height
         );
-        let hidden = self.hidden_key(window, size);
-        self.fills.insert(
-            (patch.id, patch.seed),
-            (patch.clone(), window, hidden, stored, engine, data),
-        );
+        self.fills.insert((patch.id, patch.seed), made);
         true
     }
 
@@ -49,7 +59,7 @@ impl Ai {
         if !self.disk {
             return None;
         }
-        Some(self.store.as_ref()?.root().parent()?.join("masks"))
+        self.masks_root.clone()
     }
 
     /// What reads the fills kept on disk for `file` without this `Ai`:
@@ -110,19 +120,20 @@ impl Ai {
         region: &Region,
         image: &WorkingImage,
         window: Window,
-        engine: Engine,
-        mut data: Vec<f32>,
-    ) -> Vec<f32> {
-        for v in &mut data {
-            *v = half::f16::from_f32(v.clamp(-65504.0, 65504.0)).to_f32();
-        }
+        made: (Engine, bool),
+        data: Vec<f32>,
+    ) -> FillData {
+        let data: FillData = data
+            .iter()
+            .map(|v| half::f16::from_f32(v.clamp(-65504.0, 65504.0)))
+            .collect();
         let size = (image.width, image.height);
         let print = window_print(image, region, window);
         if let Some(path) = self.fill_path(patch, region, size, window) {
             self.let_go_of_earlier(patch, region, size, window);
             write_slot(
                 &path,
-                engine,
+                made,
                 size,
                 window,
                 (region.width, region.height),
@@ -131,9 +142,20 @@ impl Ai {
             );
         }
         let hidden = self.hidden_key(window, size);
+        // LaMa's kept from before the remove took the window has served
+        // its turn once another fill takes the slot.
+        self.superseded.remove(&(patch.id, patch.seed));
         self.fills.insert(
             (patch.id, patch.seed),
-            (patch.clone(), window, hidden, print, engine, data.clone()),
+            (
+                patch.clone(),
+                window,
+                hidden,
+                print,
+                made.0,
+                made.1,
+                Arc::clone(&data),
+            ),
         );
         data
     }
@@ -404,12 +426,17 @@ pub(super) fn window_print(image: &WorkingImage, region: &Region, window: Window
 /// number of bins leaves the reduced picture's pixels off the full
 /// ones by that side modulo the factor, at most one full pixel at a
 /// factor of two; the median compare takes it in.
+///
+/// Each row of blocks is summed on its own thread, its pixels added in
+/// the order one pass down the window adds them, so the print is the
+/// same to the bit on any number of threads (the tests' `print_plain`).
 fn reduced_print(
     image: &WorkingImage,
     region: &Region,
     window: Window,
     factor: usize,
 ) -> WindowPrint {
+    use rayon::prelude::*;
     let covered = |px: usize, py: usize| {
         px >= region.x
             && px < region.x + region.width
@@ -421,7 +448,6 @@ fn reduced_print(
         window.width.div_ceil(PRINT_BLOCK),
         window.height.div_ceil(PRINT_BLOCK),
     );
-    let mut sums = vec![([0.0f64; 3], 0usize); bw * bh];
     let (x0, x1) = (
         window.x / factor,
         (window.x + window.width).div_ceil(factor).min(image.width),
@@ -433,31 +459,42 @@ fn reduced_print(
             .min(image.height),
     );
     let inside = |c: usize, from: usize, len: usize| c >= from && c < from + len;
-    for ry in y0..y1 {
-        let cy = ry * factor + factor / 2;
-        if !inside(cy, window.y, window.height) {
-            continue;
-        }
-        for rx in x0..x1 {
-            let cx = rx * factor + factor / 2;
-            if !inside(cx, window.x, window.width) {
-                continue;
+    let rows: Vec<Vec<([f64; 3], usize)>> = (0..bh)
+        .into_par_iter()
+        .map(|by| {
+            // The window's rows whose blocks are this row's.
+            let top = window.y + by * PRINT_BLOCK;
+            let band = top..(top + PRINT_BLOCK).min(window.y + window.height);
+            let mut sums = vec![([0.0f64; 3], 0usize); bw];
+            for ry in y0..y1 {
+                let cy = ry * factor + factor / 2;
+                if !band.contains(&cy) {
+                    continue;
+                }
+                for rx in x0..x1 {
+                    let cx = rx * factor + factor / 2;
+                    if !inside(cx, window.x, window.width) {
+                        continue;
+                    }
+                    let hole = (0..factor).any(|dy| {
+                        (0..factor).any(|dx| covered(rx * factor + dx, ry * factor + dy))
+                    });
+                    if hole {
+                        continue;
+                    }
+                    let i = (ry * image.width + rx) * 3;
+                    let (sum, n) = &mut sums[(cx - window.x) / PRINT_BLOCK];
+                    for (s, v) in sum.iter_mut().zip(&image.data[i..i + 3]) {
+                        *s += f64::from(*v);
+                    }
+                    *n += 1;
+                }
             }
-            let hole = (0..factor)
-                .any(|dy| (0..factor).any(|dx| covered(rx * factor + dx, ry * factor + dy)));
-            if hole {
-                continue;
-            }
-            let i = (ry * image.width + rx) * 3;
-            let (sum, n) =
-                &mut sums[((cy - window.y) / PRINT_BLOCK) * bw + (cx - window.x) / PRINT_BLOCK];
-            for (s, v) in sum.iter_mut().zip(&image.data[i..i + 3]) {
-                *s += f64::from(*v);
-            }
-            *n += 1;
-        }
-    }
-    sums.iter()
+            sums
+        })
+        .collect();
+    rows.iter()
+        .flatten()
         .map(|(sum, n)| {
             if *n == 0 {
                 return [EMPTY_BLOCK; 3];
@@ -478,12 +515,12 @@ fn reduced_print(
 fn write_fill(
     path: &Path,
     version: u8,
-    engine: Engine,
+    made: (Engine, bool),
     size: (usize, usize),
     window: Window,
     region: (usize, usize),
     print: &[[u16; 3]],
-    data: &[f32],
+    data: &[half::f16],
 ) -> bool {
     use std::io::Write;
     let part = path.with_extension("fill-part");
@@ -493,7 +530,7 @@ fn write_fill(
         }
         let mut out = std::io::BufWriter::new(std::fs::File::create(&part)?);
         out.write_all(FILL_MAGIC)?;
-        out.write_all(&[version, engine_byte(engine)])?;
+        out.write_all(&[version, engine_byte(made)])?;
         for n in fill_numbers(size, window, region) {
             out.write_all(&u32::try_from(n)?.to_le_bytes())?;
         }
@@ -504,9 +541,10 @@ fn write_fill(
             }
         }
         for v in data {
-            out.write_all(&half::f16::from_f32(*v).to_le_bytes())?;
+            out.write_all(&v.to_le_bytes())?;
         }
-        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        let out = out.into_inner().map_err(|e| e.into_error())?;
+        greycard_core::fs::sync_file(&out, &part, true)?;
         std::fs::rename(&part, path)?;
         Ok(())
     };
@@ -543,7 +581,7 @@ fn read_slot(
     window: Window,
     region: (usize, usize),
     takes: impl Fn(&[[u16; 3]]) -> bool,
-) -> Option<(Engine, WindowPrint, Vec<f32>)> {
+) -> Option<((Engine, bool), WindowPrint, FillData)> {
     let mut files: Vec<_> = slot_files(slot)
         .into_iter()
         .filter_map(|f| {
@@ -562,12 +600,12 @@ fn read_slot(
 /// else over the oldest. True when it was written.
 fn write_slot(
     slot: &Path,
-    engine: Engine,
+    made: (Engine, bool),
     size: (usize, usize),
     window: Window,
     region: (usize, usize),
     print: &[[u16; 3]],
-    data: &[f32],
+    data: &[half::f16],
 ) -> bool {
     let files = slot_files(slot);
     let same = |f: &Path| {
@@ -578,19 +616,19 @@ fn write_slot(
         });
         same
     };
-    let made = |f: &Path| std::fs::metadata(f).and_then(|m| m.modified()).ok();
+    let modified = |f: &Path| std::fs::metadata(f).and_then(|m| m.modified()).ok();
     let Some(target) = files
         .iter()
         .find(|f| same(f))
         .or_else(|| files.iter().find(|f| !f.exists()))
-        .or_else(|| files.iter().min_by_key(|f| made(f)))
+        .or_else(|| files.iter().min_by_key(|f| modified(f)))
     else {
         return false;
     };
     write_fill(
         target,
         FILL_VERSION,
-        engine,
+        made,
         size,
         window,
         region,
@@ -602,7 +640,8 @@ fn write_slot(
 /// A fill kept on disk, if the file is there and was written at
 /// `version` for a picture of `size`, `window` and a region of
 /// `region`'s size, and `takes` its print (none before version 5): the
-/// engine that made it, the print, and the values.
+/// engine that made it and whether below its size ([`engine_byte`]), the
+/// print, and the values.
 fn read_fill(
     path: &Path,
     version: u8,
@@ -610,7 +649,7 @@ fn read_fill(
     window: Window,
     region: (usize, usize),
     takes: impl FnOnce(&[[u16; 3]]) -> bool,
-) -> Option<(Engine, WindowPrint, Vec<f32>)> {
+) -> Option<((Engine, bool), WindowPrint, FillData)> {
     use std::io::Read;
     // The header and the print first: a slot of another version or
     // picture is not read through on every develop.
@@ -623,8 +662,9 @@ fn read_fill(
         return None;
     }
     let engine = match e {
-        0 => Engine::Lama,
-        1 => Engine::Remove,
+        0 => (Engine::Lama, false),
+        1 => (Engine::Remove, true),
+        2 => (Engine::Remove, false),
         _ => return None,
     };
     let numbers = fill_numbers(size, window, region);
@@ -673,7 +713,7 @@ fn read_fill(
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|b| half::f16::from_le_bytes(*b).to_f32())
+        .map(|b| half::f16::from_le_bytes(*b))
         .collect();
     Some((engine, print, data))
 }
@@ -924,7 +964,7 @@ impl FillReader {
 /// two grids are off by that side modulo the factor (at most one full
 /// pixel at two), which a thumbnail does not show.
 fn box_down(
-    data: &[f32],
+    data: &[half::f16],
     full: &Region,
     region: &Region,
     image: &WorkingImage,
@@ -945,7 +985,7 @@ fn box_down(
                     }
                     let i = ((fy - full.y) * full.width + (fx - full.x)) * 3;
                     for (s, v) in sum.iter_mut().zip(&data[i..i + 3]) {
-                        *s += v;
+                        *s += f32::from(*v);
                     }
                     n += 1;
                 }
@@ -975,10 +1015,16 @@ fn fill_numbers(size: (usize, usize), window: Window, region: (usize, usize)) ->
     ]
 }
 
-fn engine_byte(engine: Engine) -> u8 {
+/// The engine's byte in a fill's header: a removal made at its size is
+/// 2, and 1 is one made below it for the card's memory, or by a build
+/// that did not say, which is taken as below it: a fill is never
+/// taken for a full one it may not be. An older build reads 2 as
+/// another version's and makes the fill again.
+fn engine_byte((engine, lesser): (Engine, bool)) -> u8 {
     match engine {
         Engine::Lama => 0,
-        Engine::Remove => 1,
+        Engine::Remove if lesser => 1,
+        Engine::Remove => 2,
     }
 }
 

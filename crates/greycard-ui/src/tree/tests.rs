@@ -1,4 +1,5 @@
 use super::*;
+use crate::FilterState;
 
 thread_local! {
     /// The trees asked for, waiting for the test to build and land
@@ -170,6 +171,27 @@ fn scratch(what: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dunce::canonicalize(&dir).unwrap()
+}
+
+/// A tile's count is by name: no HEIF's head is read to count a
+/// folder's frames, and one in PQ, which the folder's listing leaves
+/// out, is counted.
+#[test]
+fn a_tiles_count_reads_no_heif_head() {
+    use greycard_core::picture::{heif_heads_read_under, read_heif_under};
+    use greycard_core::testing::heif::{PQ, head};
+    let dir = scratch("tiles-heif");
+    read_heif_under(&dir);
+    let shoot = dir.join("shoot");
+    std::fs::create_dir_all(&shoot).unwrap();
+    std::fs::write(shoot.join("a.HIF"), head(Some((1, 13, 5)))).unwrap();
+    std::fs::write(shoot.join("b.HIF"), head(Some((9, PQ, 9)))).unwrap();
+    let nodes = loose_nodes(&dir, false).unwrap();
+    let read = heif_heads_read_under(&dir);
+    crate::testing::remove_dir_retry(&dir);
+    let counts: Vec<usize> = nodes.iter().map(|n| n.direct).collect();
+    assert_eq!(read, 0, "no head read for a count");
+    assert_eq!(counts, [2], "the one in PQ counted");
 }
 
 fn frames(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
@@ -513,6 +535,7 @@ fn a_click_on_a_folder_sends_the_title_typed_to_its_own_frame() {
     crate::rows::land_pending(&state, &app, &worker);
     assert_eq!(state.borrow().files[0], d1);
     assert!(crate::rows::is_loaded(&state.borrow(), 0));
+    app.set_panel_tab("Info".into());
     slint::platform::update_timers_and_animations();
     let (at, size) = crate::testing::by_id(&app, "MetaSection::title-field");
     click(&app, at.x + size.width / 2.0, at.y + size.height / 2.0);
@@ -1345,7 +1368,7 @@ fn the_switch_over_a_disk_folder_clears_what_its_pass_said() {
     let day = dir.join("archive").join("day");
     let said = |state: &Rc<Shared>, app: &App| {
         crate::panel::cull::show_filter(&state.borrow(), app);
-        app.get_filter_facet_note().to_string()
+        app.global::<FilterState>().get_facet_note().to_string()
     };
     crate::panel::browser::open_folder(&state, &app, &worker, &day.join("more"));
     land_sent(&state, &app, &worker);
@@ -1358,7 +1381,11 @@ fn the_switch_over_a_disk_folder_clears_what_its_pass_said() {
         state.borrow().views.view,
         View::Branch { deep: true, .. }
     ));
-    assert!(!app.get_filter_facet_note().starts_with("Indexing"));
+    assert!(
+        !app.global::<FilterState>()
+            .get_facet_note()
+            .starts_with("Indexing")
+    );
 
     flip(&state, &app, &worker, false);
     crate::panel::browser::open_folder(&state, &app, &worker, &day);
@@ -1372,7 +1399,11 @@ fn the_switch_over_a_disk_folder_clears_what_its_pass_said() {
     assert!(said(&state, &app).starts_with("Library index busy"));
     flip(&state, &app, &worker, true);
     assert_eq!(listed(&state), ["d1.tif", "d2.tif", "m.tif"]);
-    assert!(!app.get_filter_facet_note().starts_with("Library index"));
+    assert!(
+        !app.global::<FilterState>()
+            .get_facet_note()
+            .starts_with("Library index")
+    );
     assert_eq!(state.borrow().views.index_tries, 0);
     crate::testing::remove_scratch(state, &dir);
 }
@@ -1386,7 +1417,7 @@ fn the_switch_in_cull_keeps_the_frame_and_the_mode() {
     pick(&app, "day");
     land_sent(&state, &app, &worker);
     open_at(&state, &app, &worker, 1);
-    app.invoke_cull_toggled();
+    crate::testing::cull_toggled(&app);
     assert!(state.borrow().culling.cull.is_some());
     let before = on_screen(&state);
 
@@ -1468,12 +1499,17 @@ fn the_tiles_shift_the_cells_and_the_keys_skip_them() {
     let top = crate::grid::tiles_top(1, 176.0, 6);
     assert_eq!(top, 92.0);
     assert_eq!(seen.borrow().last().map(|r| (r.2, r.3)), Some((6, top)));
-    // The tile at the sheet's first place: under the header (its two
-    // rows of controls, two of facets, and the ranges' row, 177) and
-    // the padding, at the pane's edge (240), the padding and the slack
-    // beside six cells in 1,260.
+    // The tile at the sheet's first place: under the header (as tall
+    // as its filter bar wraps in the machine's font) and the padding,
+    // at the pane's edge (240), the padding and the slack beside six
+    // cells in 1,260.
     let slack = crate::grid::slack(1260.0, 176.0, 6);
-    let (x0, y0) = (240.0 + crate::grid::PAD + slack, 177.0 + crate::grid::PAD);
+    let header =
+        i_slint_backend_testing::ElementHandle::find_by_element_id(&app, "GridSheet::grid-sheet")
+            .next()
+            .map(|e| e.absolute_position().y)
+            .expect("the sheet");
+    let (x0, y0) = (240.0 + crate::grid::PAD + slack, header + crate::grid::PAD);
     let (at, size) = crate::testing::by_key(&app, FOLDER_TILE, "export");
     assert_eq!((at.x, at.y), (x0, y0));
     assert_eq!((size.width, size.height), (176.0, 88.0));

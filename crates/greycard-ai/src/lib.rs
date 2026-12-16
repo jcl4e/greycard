@@ -18,6 +18,7 @@ pub mod highlight;
 pub mod image;
 pub mod landscape;
 pub mod matte;
+pub mod moving;
 pub mod ram;
 pub mod refine;
 pub mod registry;
@@ -29,6 +30,7 @@ pub mod sky;
 pub mod store;
 pub mod subject;
 mod unpack;
+pub mod whole;
 
 pub use cache::Cache as DenoiseCache;
 pub use denoise::Denoiser;

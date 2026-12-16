@@ -19,7 +19,7 @@ Start here, in this order:
 
 ## 1. The crates and the layer rule
 
-Eighteen crates under `crates/`, and the fuzz targets in `fuzz/`.
+Nineteen crates under `crates/`, and the fuzz targets in `fuzz/`.
 "Depends on" is the crate's normal dependencies among our own crates,
 as its `Cargo.toml` has them; test-only dependencies are left out.
 
@@ -29,13 +29,14 @@ as its `Cargo.toml` has them; test-only dependencies are left out.
 | `greycard-edit` | The edit schema in physical units, its sections, migrations, the sidecar and its history, versions, sync, and the `Loader` trait for profiles and looks | core |
 | `greycard-edit-io` | Other tools' files read into the edit (Lightroom, RawTherapee, XMP), preset import, the profile and look stores (`Stores`), and a frame's sidecar as an open reads it (`on_disk`) | core, edit |
 | `greycard-lens` | The lensfun database and Adobe's `.lcp` files, fetched and matched to a frame | core |
-| `greycard-gpu` | The device versions of core's ops (CA, demosaic, lens, local contrast, dehaze, sharpen), each held to its reference, and the `Context` a device's owner lends the engine | core |
+| `greycard-gpu` | The device versions of core's ops (CA, demosaic, lens, local contrast, dehaze, sharpen), each held to its reference, the film's per-pixel model read from its own baked tables, and the `Context` a device's owner lends the engine | core, film |
 | `greycard-ai` | ONNX Runtime, the model store and registry, the learned masks, the learned denoiser, and the fill | core |
 | `greycard-match` | The camera match's fit: the maker's look from the JPEG a raw carries | core |
+| `greycard-film` | The film simulation, a port of spektrafilm: its pack of film and paper profiles read and checked, the store entry that pins it, the spectra the model works in, and the per-pixel model with its baked tables; the engine develops with it as its last stage, on the CPU, and greycard-gpu holds the per-pixel model's device twin | none |
 | `greycard-render` | A developed frame made into a picture or a file: the CPU finish the shader is held to, AgX, the profile tone curve, the output sharpen, the masks' detail bands, geometry, the border, the watermark, and the export (JPEG, PNG, 16-bit TIFF, and lossless WebP) | core, edit |
 | `greycard-library` | The SQLite index, the roots, the thumbnail cache, collections, stacks and their carried copies, the catalog import, and a sidecar held or noted from disk | core, edit, edit-io |
 | `greycard-viewport` | The viewport's shader and its renderer, the scopes' binning, the monitor's display table, and the device's loss flag; no Slint type | core, edit, gpu, render |
-| `greycard-engine` | The stage list and the walk, the worker and its jobs, the reduced develop, the thumbnail pool, the previews, the edit's pictures, the models' side, the export queue, sheet, and headless run, the settings subset, and the camera match's runner and the measurement runners over the export's develop | core, edit, edit-io, lens, gpu, render, ai, match, library |
+| `greycard-engine` | The stage list and the walk, the worker and its jobs, the reduced develop, the thumbnail pool, the previews, the edit's pictures, the models' side, the export queue, sheet, and headless run, the settings subset, and the camera match's runner and the measurement runners over the export's develop | core, edit, edit-io, lens, gpu, render, ai, match, library, film |
 | `greycard-slint` | The `.slint` files compiled to Rust, a crate of its own so a change to the editor's code does not recompile them | none |
 | `greycard-version` | The build's version and its label, the commit stamped by the build script, a crate of its own so a new commit recompiles only the two binaries' crates | none |
 | `greycard-i18n-probe` | A test of the window's translation mechanism on a catalog of its own: one `.slint` component, one French `.po`, select and read; never shipped (`publish = false`) | none |
@@ -54,6 +55,7 @@ The layers, each crate naming only crates on rows below its own:
 2   greycard-render     greycard-edit-io
 1   greycard-edit   greycard-gpu   greycard-ai   greycard-lens   greycard-match
 0   greycard-core   (rawler, rawcolor)        greycard-slint (Slint)   greycard-version
+    greycard-film
 
     tools: greycard-bench (core, ai), ort-dylib, greycard-i18n-probe,
            fuzz/ (core, edit, edit-io, library)
@@ -135,7 +137,7 @@ must give, and the list is made from its `Facts`.
 | `Demosaic` | Mosaic to camera RGB | core, `demosaic_prepared` (`rcd.rs`, `amaze.rs`, `vng4.rs`, `xtrans.rs`, `dual.rs`) | `amaze.wgsl`, `rcd.wgsl`, `vng4.wgsl`, `dual.wgsl` (Bayer; X-Trans stays on the CPU); `crates/greycard-gpu/tests/amaze.rs` and `demosaic.rs` |
 | `Bin` | In place of the demosaic, for the reduced develop | core, `develop/reduced.rs` | none |
 | `Learned` | In place of the demosaic: the learned denoiser's network and a plain demosaic beside it | ai, through the walk's `Models` (`worker/base.rs`) | ONNX Runtime's own providers |
-| `Denoise` | The profiled denoise on camera RGB | core, `develop/denoise.rs` | none |
+| `Denoise` | The profiled denoise on camera RGB | core, `develop/denoise.rs` and `nlm.rs`, from one `denoise::Plan` | `denoise.wgsl` (a monochrome plane stays on the CPU); `crates/greycard-gpu/tests/denoise.rs` |
 | `HighlightFill` | The learned highlight fill, where the edit names a version this build has, on a Bayer raw of the camera's own: fields made from the plain picture through the matrix, applied to it and a learned pair's other half, in the mosaic's frame; at a bin, look-scaled. The frame's range is carried to `Tap::Guide` as a shift from before the fill. The fields are kept (`KeptFill`, in `Kept`, counted in its bytes and shelved only with a filled picture) and applied again by a walk of the same steps in the same places; the walk asks its hold between the fill's parts whether to give way | core, `develop/highlight_fill/camera.rs`; weights from ai's `highlight`; the stage in the engine's `highlight_fill.rs` and `walk::fill_op` | none |
 | `HighlightStandIn` | The window's alone, never in a list an edit makes: the last fields applied through this walk's white balance, standing in for `HighlightFill` while a white balance or the profiled denoise's strength moves (`stages::stands_in_for`); walked on a copy of the frame's kept points, which keep none of it | engine, `highlight_fill::stand_in` over core's `CameraFill::through` | none |
 | `Warp` | A DNG's own lens warps, on the camera's geometry | core, `develop/warp.rs` | none |
@@ -153,6 +155,7 @@ must give, and the list is made from its `Facts`.
 | `Dehaze` | Dehaze; its fit stays on the CPU | core, `develop/dehaze.rs` | `dehaze.wgsl`; `crates/greycard-gpu/tests/dehaze.rs` |
 | `Tap::MaskPicture` | The picture a refined mask's edge is made against | render, `refine.rs` | none |
 | `Sharpen` | Capture sharpen | core, `develop/sharpen.rs` | `sharpen_apply.wgsl` and two more; `crates/greycard-gpu/tests/sharpen.rs` |
+| `Film` | The film simulation in the display curve's place, the develop's last stage, on a raw whose edit has it on and where the pack is in the cache | film, `frame.rs`; the engine's `film.rs` | none yet (the per-pixel model's twin is `film.wgsl`, §909; a device run ahead of the film is read back) |
 | `Finish` | Tone (or the camera profile's own tone curve in the display curve's place), color, the look, the masks' adjustments, the output sharpen on the display-referred luminance, and the output space: `Finish::Shader` for the viewport, `Finish::Cpu` then the border and the mark for a file | render, `finish.rs`, `profile_tone.rs`, `output_sharpen.rs`; the engine's `finish.rs` reads both ends off a walk | `viewport.wgsl`, and `osharp.wgsl` for the output sharpen, in greycard-viewport; `crates/greycard-viewport/src/render/tests.rs` (`the_shader_is_the_cpu_over_random_edits`, §221; `a_profile_tone_curve_on_the_gpu_is_the_cpus`; `the_output_sharpen_on_the_gpu_is_the_cpus`) |
 
 A DNG's mosaic opcodes run inside `Prepare`, on the cropped mosaic

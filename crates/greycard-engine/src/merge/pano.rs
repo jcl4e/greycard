@@ -237,11 +237,12 @@ pub fn edit_for_pano(reference: &Edit) -> Edit {
 }
 
 /// Whether frames walked under edit `a` and under edit `b` come out
-/// alike for a panorama: the same demosaic, camera profile, lens
-/// section, and learned denoiser. What else an edit holds, a merge's
-/// walk does not read.
+/// alike for a panorama: the same demosaic, hot pixel repair, camera
+/// profile, lens section, and learned denoiser. What else an edit
+/// holds, a merge's walk does not read.
 pub fn walks_alike(a: &Edit, b: &Edit) -> bool {
     a.demosaic == b.demosaic
+        && a.hot_pixels == b.hot_pixels
         && a.camera == b.camera
         && a.lens == b.lens
         && a.noise.tier() == b.noise.tier()
@@ -1135,7 +1136,7 @@ fn laid(
             },
         )?;
         writer.flush()?;
-        writer.get_ref().sync_all()?;
+        greycard_core::fs::sync_file(writer.get_ref(), to, true)?;
         drop(writer);
         Ok(())
     })();

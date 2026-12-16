@@ -32,20 +32,36 @@ clear in hand.
 
 | Row | Choices | Default | What it does |
 |---|---|---|---|
-| **Format** | **JPEG**, **PNG**, **TIFF 16-bit**, **WebP** | JPEG | JPEG for sharing. PNG is lossless. TIFF 16-bit keeps the most tonal detail, for printing or further work in another editor. WebP is lossless too, and smaller than a PNG; it takes no side longer than 16383 px. |
+| **Format** | **JPEG**, **PNG**, **TIFF 8-bit**, **TIFF 16-bit**, **WebP** | JPEG | JPEG for sharing. PNG is lossless. TIFF 16-bit keeps the most tonal detail, for printing or further work in another editor. TIFF 8-bit is the same file with 8-bit samples, dithered as a PNG is. WebP is lossless too, and smaller than a PNG; it takes no side longer than 16383 px. |
 | **Quality** | 50 to 100 | 92 | JPEG only. Higher is a larger file with fewer artifacts. |
 | **Long edge** | **Full**, **4096**, **2048**, **1024**, **Custom** | Full | The size of the picture's longer side, in pixels. An export is never made larger than the picture. |
 | **Pixels** | a number | 1600 | Shown with **Custom**. The sheet shows the size that comes out, such as 1600 × 1067. |
 | **Sharpen** | **Off**, **Low**, **Standard**, **High** | Standard | Sharpens the picture after it is made smaller, since shrinking softens it. It does nothing at **Full** size, and the label is dimmed then. A frame whose edit has an [Output sharpen](develop.md#output-sharpen) takes that instead, and the sheet says so. |
-| **Color** | **sRGB**, **Display P3**, **Rec.2020**, **Adobe RGB**, **Gray Gamma 2.2** | sRGB | sRGB for the web and most screens. Display P3 for recent phones and Macs. Rec.2020 for the widest color. Adobe RGB for a print lab or a workflow that asks for it; it has its own gamma, and the file's profile says so. Gray Gamma 2.2 writes one grey channel; see [Grey](#grey). |
+| **Color** | **sRGB**, **Display P3**, **Rec.2020**, **Adobe RGB**, **ProPhoto RGB**, **Gray Gamma 2.2**, or a profile from **From a file...** | sRGB | sRGB for the web and most screens. Display P3 for recent phones and Macs. Rec.2020 for the widest color. Adobe RGB for a print lab or a workflow that asks for it; it has its own gamma, and the file's profile says so. ProPhoto RGB for a workflow that works in it. **From a file...** exports to an RGB matrix ICC profile you load; see [A profile from a file](#a-profile-from-a-file). Gray Gamma 2.2 writes one grey channel; see [Grey](#grey). |
 | **Embed profile** | on or off | on | Writes the color profile into the file, so other programs show its colors correctly. Leave it on. |
 | **Metadata** | **All**, **No edit**, **None** | All | What the file says about where it came from. See below. |
 | **Subfolder** | a folder name | empty | Where the file goes. See [Where the files go](#where-the-files-go). |
 | **Name** | a pattern | `{name}` | What each file is called. See [The file's name](#the-files-name). |
-| **If it exists** | **Increment**, **Overwrite**, **Skip** | Increment | What happens when a file of that name is already there. See [When a file is already there](#when-a-file-is-already-there). |
+| **If it exists** | **Increment**, **Overwrite**, **Overwrite if changed**, **Skip** | Increment | What happens when a file of that name is already there. See [When a file is already there](#when-a-file-is-already-there). |
 | **Watermark** | **Off**, **Text**, **Image** | Off | A mark laid over the picture. See [Watermark](#watermark). |
 | **Border** | **Off**, four colors, **Match** | Off | A band of color around the picture. See [Border](#border). |
 | **Folder** | **Choose...** | the last folder chosen | Where **Export** writes, at the foot of the sheet. See [Where the files go](#where-the-files-go). |
+
+### A profile from a file
+
+**From a file...**, under the color spaces, opens a chooser for an ICC
+profile, and the export is made in it. Each profile you load stays on
+the list as a row of its own, by its description, and the last five
+are kept. A profile that is not an RGB matrix profile is refused, and
+the status line says "not loaded" and names the file.
+
+### Eight bits
+
+A JPEG, PNG, TIFF 8-bit, or WebP has 256 levels a channel, so a smooth
+gradient such as a sky can band. These exports are dithered, with
+noise too fine to see, so it does not. A JPEG is dithered at
+**Quality** 95 and above, where its compression keeps the dither; below
+that it is rounded.
 
 ### Grey
 
@@ -74,7 +90,14 @@ shows shifted tones.
   location, and your author and copyright are left out.
 
 Under **All** and **No edit**, the frame's star rating and color label
-go in too, as Lightroom writes them; a reject is not written.
+go in too, as Lightroom writes them (`xmp:Rating` and `xmp:Label`); a
+reject is not written. The frame's title, caption, and place from its
+**METADATA** section (a sublocation, a city, a state or province, and
+a country) go in as well. A GPS position a geotagger such as GeoSetter
+wrote into the frame's XMP sidecar goes into the file's GPS tags in
+place of the camera's; one that only repeats the camera's position
+keeps the camera's GPS tags as they are. A Nikon raw whose camera recorded the time
+only in its World Time setting keeps its time zone.
 
 ### Watermark
 
@@ -169,9 +192,14 @@ pattern, text with these tokens in it:
 | Token | Becomes |
 |---|---|
 | `{name}` | the source file's name, without its extension |
+| `{num}` | the last number in the source file's name, `0042` of `IMG_0042`; nothing for a name with no digits, and a `-`, `_`, space, `.`, or `/` beside it goes too |
 | `{seq}` | the frame's number in the export, from 1, as wide as the last number needs (`01` to `12` for twelve frames) |
 | `{seq:101}` | the same from 101; `{seq:0001}` is at least four digits wide |
+| `{total}` | the number of frames in this export set, without leading zeroes |
 | `{date}` | the day it was taken, as `2026-10-31`; with no capture date, the day the file was last written, and with no file, today |
+| `{yyyy}`, `{mm}`, `{dd}` | the year, month, and day on their own, as `2026`, `10`, and `31` |
+| `{hours}`, `{mins}`, `{secs}` | the capture time's hour, minute, and second, each two digits |
+| `{ms}` | the capture time's milliseconds, three digits; `000` when not recorded |
 | `{date:%Y%m%d}` | the day by `%Y`, `%y`, `%m`, and `%d` (`%%` for a `%`): `20261031` |
 | `{date:%Y%m%d-%H%M%S}` | the time it was taken too, by `%H`, `%M`, and `%S`: `20261031-143005`, so frames from several cameras sort by time; midnight when only the day is known |
 | `{camera}` | the camera's make and model, as the import shows it, or "Unknown camera" |
@@ -185,10 +213,25 @@ names each frame as `{name}` would; the line shows that name in
 yellow, and the log says why. The pattern is kept in a preset and
 for **Ctrl+E**.
 
+The time tokens use the shifted capture time too, keeping its recorded
+fraction. With no capture date, the time is the file's modification
+time and `{ms}` is `000`. `{name}` keeps the source's name instead,
+including any time it was named with at import.
+
+For `{ms}`, greycard reads the source file's metadata even when the
+frame is in the library index, which stores times only to the second.
+This extra read can slow naming, especially for files on a network drive.
+
+`{total}` counts the set when it is queued, including any frames later
+skipped or not written. Each queued set has its own total. Use
+`({seq} of {total})` to number an export set, such as `(01 of 12)`.
+
 A `/` in the pattern makes a folder under the destination:
-`{date:%Y}/{camera}/{name}` writes `2026/Canon EOS R5/IMG_0001.jpg`,
-and the line under the field shows the path. The folders are made as
-the files are written. Only a `/` you type makes one: a `/` inside
+`{yyyy}/{mm}/{date}-{name}` writes `2026/10/2026-10-31-IMG_0001.jpg`,
+and `{date:%Y}/{camera}/{name}` writes
+`2026/Canon EOS R5/IMG_0001.jpg`. The line under the field shows the
+path. The folders are made as the files are written. Only a `/` you
+type makes one: a `/` inside
 what a token becomes, as in `{date:%Y/%m}`, is written `_`. A pattern
 cannot lead out of the destination.
 
@@ -219,6 +262,8 @@ and each frame goes into that folder inside its own raw's folder, made
 when needed. Frames from three shoots land in three `export` folders,
 one beside each shoot. A name in **Subfolder** wins over the folder
 chosen, so a preset with its own subfolder always writes there.
+Tokens such as `{yyyy}` go in **Name**, not **Subfolder**; a subfolder
+name with `{` or `}` is refused.
 
 The **Folder** row says so, such as "edited beside each original",
 and so does a line under the field: "Saved in edited beside each
@@ -237,9 +282,17 @@ The name must go down from the raw's folder. A full path, or one with
 
 - **Increment** writes beside it as `IMG_0001-1.jpg`.
 - **Overwrite** replaces it.
+- **Overwrite if changed** passes over a file that is already what
+  this export would write, and writes over a file greycard made that
+  is out of date, such as after you edited the frame, without asking.
+  A file greycard did not make is asked about on the sheet below,
+  where **Keep both** writes beside it. A frame whose last export was
+  made without something its edit names, such as a model that was not
+  downloaded, is never passed over.
 - **Skip** leaves it and writes nothing.
 
-Under **Overwrite**, greycard first checks for files it would replace.
+Under **Overwrite**, greycard first checks for files it would replace;
+under **Overwrite if changed**, for files it did not make.
 If any are there, a sheet lists every one by its full path and asks:
 
 - **Keep both** (the default, and what Enter does) writes each new
@@ -251,7 +304,13 @@ If any are there, a sheet lists every one by its full path and asks:
 
 The status line shows progress. For several frames, the **Export...**
 button becomes **Stop export**. Click it or press Esc to finish the
-frame in hand and leave the rest.
+frame in hand and leave the rest. In every view, a running export also
+shows on one card, with a bar and its count.
+
+Each export is also a job on the jobs list, at the right of the top
+bar: its frames and where they go, how far it has got, and a square
+that stops it as **Stop export** does. An export where a frame did not
+go stays on the list, in red, until its **×** dismisses it.
 
 If an edit uses something this computer has not got, such as a
 Subject mask whose model is not downloaded, the file is still written
@@ -321,15 +380,15 @@ queued twice shows twice.
   filmstrip shows the queued frames in the grid's order, without the
   headings. **G** goes back to the queue's grid. A line at the top of
   the right-hand panel says the frame is queued for export.
-- The **Library** and **Loupe** buttons at the top of the left pane
-  leave the queue's view, back to what you had open before it, on the
-  same frame, with its tools.
+- **Library** and **Develop** in the left module strip leave the
+  queue's view, back to what you had open before it, on the same frame,
+  with its tools.
 - Editing is off in the queue's view, in the grid and the Loupe alike.
   The develop tabs, the presets, the history, and the snapshots are
   hidden. Undo, paste, sync, versions, turns, and presets do nothing,
   and the frame menu dims them. Zoom, Fit, the scopes, soft
   proof, and the rating, flag, and label keys still work, as does
-  Cull. **Export** is for the queue's run here: an export of the
+  Library's Loupe. **Export** is for the queue's run here: an export of the
   chosen frames does nothing.
 
 ## Edit in another app
@@ -379,6 +438,8 @@ typed, with a pair of double quotes around one that holds spaces;
 `{file}` stands for the files, and without it they come last. No
 shell reads them. A desktop entry on Linux takes none. On a Mac, an
 app that is already running gets the files but none of the arguments.
+Settings saved by this version lose the raw apps, and the names and
+arguments, if 0.13.1 opens and saves them.
 
 ## An export in History
 
@@ -421,8 +482,9 @@ where they go.
 | `--all` | With a folder: writes every frame of the opened folder, in the folder's order. Give the folder's path; not with `--also` or `--preset`. |
 | `--export-preset NAME` | Uses a saved export preset. Without it, the sheet as you last left it. |
 | `--long-edge N` | Long side in pixels. Never enlarges. |
-| `--on-exists WHAT` | `increment`, `overwrite` or `skip`. |
-| `--version-name NAME` | Exports each frame's version of that name instead of the frame's own edit, named `IMG_0001-NAME.jpg` in a folder, and recorded in the version's history. A frame with no version of that name stops the run. |
+| `--on-exists WHAT` | `increment`, `overwrite`, `overwrite-if-changed`, or `skip`. |
+| `--version-name NAME` | Exports each frame's version of that name instead of the frame's own edit, recorded in the version's history. Into a folder, the file is named `IMG_0001-NAME.jpg`. A file you give without that version stops the run. With `--all`, a folder's frames without it are left out, each named on the terminal, and the run exits 2; it stops only when none of them has it, or when a frame's sidecar can't be read. It can't be used with `--no-sidecars`. |
+| `--filter 'TERMS'` | Exports only the frames that pass the filter, written as in the [filter bar](library.md#typing) and quoted as one argument: `--filter 'flag:pick rating>=3'`. It takes the terms a frame's own sidecar answers: `rating`, `flag`, `label`, `name`, `keyword`, `kind`, and plain words; `camera:`, `iso`, `date`, `missing` and the other terms that need the library are refused. On a folder it needs `--all`, and it can't be used with `--no-sidecars`. The rest are left out, a file you give among them, and the last line counts them; the run exits 0. A filter no frame passes stops the run, and so does a frame whose sidecar can't be read. With `--version-name`, the filter picks the frames and then the version is looked for in each; versions share their frame's rating, flag and label. |
 | `--preset NAME` | Applies a develop preset first, saved as a step in the history of the frame opened: the file given, or in a folder the one you last had open. Not with `--all`; lay a preset over many files with `greycard presets --apply NAME <files>`, then export. |
 | `--cpu` | Develops on the CPU alone, without the GPU. Slower, and the same file on every machine. The editor's `--export` takes `--cpu-ops` for this. |
 | `--exposure EV`, `--develop-temperature K`, `--agx` | Change this export only, on the frame opened (with `--all` or several frames, on every frame). Not saved to the frame. `--exposure 0` sets the exposure to 0. |
@@ -456,7 +518,7 @@ the same:
 |---|---|
 | 0 | Every frame written as its edit asks (or skipped, under `skip`). |
 | 1 | A frame was not written, or the run could not start. The reason is given. |
-| 2 | Every frame was written, but some without something the edit names that this computer has not got, such as a look or a downloaded mask model. Each is named. |
+| 2 | Every frame was written, but some without something the edit names that this computer has not got, such as a look or a downloaded mask model, or with `--all --version-name` some of a folder's frames were left out without the version. Each is named. |
 
 On Windows the program is `greycard.exe`.
 

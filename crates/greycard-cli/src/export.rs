@@ -40,14 +40,21 @@ pub(crate) struct ExportArgs {
     /// The long edge in pixels, over the sheet's size; never enlarges
     #[arg(long, value_name = "PX")]
     long_edge: Option<u32>,
-    /// What a file there already gets: increment, overwrite or skip;
-    /// without it, the sheet's choice
-    #[arg(long, value_name = "WHAT", value_parser = crate::common::on_exists_named)]
+    /// What a file there already gets: increment, overwrite,
+    /// overwrite-if-changed, or skip; without it, the sheet's choice
+    #[arg(long, value_name = "WHAT", value_parser = crate::common::export_on_exists_named)]
     on_exists: Option<OnExists>,
     /// Export this version of each frame, by its name, rather than the
-    /// file's own edit
+    /// file's own edit; with --all, a folder's frames without it are
+    /// left out, and the run exits 2
     #[arg(long, value_name = "NAME")]
     version_name: Option<String>,
+    /// Only the frames that pass this filter, written as in the filter
+    /// bar and quoted as one argument: 'flag:pick rating>=3'. The
+    /// terms a frame's sidecar answers: rating, flag, label, name,
+    /// keyword, kind, and plain words. On a folder, with --all
+    #[arg(long, value_name = "TERMS")]
+    filter: Option<String>,
     /// Exposure in stops, over the edit's, for this run alone; 0
     /// resets it
     #[arg(long, value_name = "EV", allow_negative_numbers = true)]
@@ -101,6 +108,7 @@ impl ExportArgs {
             long_edge: self.long_edge,
             on_exists: self.on_exists,
             version_name: self.version_name,
+            filter: self.filter,
             overrides: Overrides {
                 temperature: self.develop_temperature,
                 exposure: self.exposure,
@@ -117,7 +125,8 @@ impl ExportArgs {
 
 /// The export, to its exit code: 0 for every frame written as its edit
 /// asks, 2 for every frame written but some without something the edit
-/// names that this machine has not got, an error (1) for a frame not
+/// names that this machine has not got or some of a folder's frames
+/// left out without the version named, an error (1) for a frame not
 /// written or a run that could not begin.
 pub(crate) fn export(args: ExportArgs) -> Result<u8> {
     let presets = preset::Store::user();
@@ -205,5 +214,17 @@ mod tests {
         ]);
         assert_eq!(req.author.as_deref(), Some("Zoë Ångström"));
         assert_eq!(req.copyright.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn overwrite_if_changed_is_accepted_by_export_and_refused_by_other_commands() {
+        let req = request(&["a.CR3", "out.jpg", "--on-exists", "overwrite-if-changed"]);
+        assert_eq!(req.on_exists, Some(OnExists::OverwriteIfChanged));
+        assert!(crate::common::on_exists_named("overwrite-if-changed").is_err());
+        assert!(crate::common::on_exists_named("overwrite if changed").is_err());
+        assert_eq!(
+            crate::common::on_exists_named("overwrite").ok(),
+            Some(OnExists::Overwrite)
+        );
     }
 }
