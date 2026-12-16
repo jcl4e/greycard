@@ -2537,6 +2537,39 @@ mod tests {
         assert_eq!(runs, 1);
     }
 
+    /// The DNG carries the camera's levels, unclipped: a red photosite
+    /// at three quarters of its range is 1.5 under its gain of two, and
+    /// comes out of the DNG at 0.75, not at the 0.5 a cut at one would
+    /// leave; a saturated one at 1.0, not cut to the green's 0.5. The
+    /// stand-in network passes its input through, so a prepare that
+    /// clipped shows here.
+    #[test]
+    fn the_dngs_samples_are_unclipped() {
+        let levels = [[850u16, 400, 300], [1100, 400, 300]];
+        for highlights in [HighlightMode::Clip, HighlightMode::default()] {
+            for raw in levels {
+                let frame = raw_frame(16, |_, _, c| raw[c]);
+                let settings = DevelopSettings {
+                    highlights,
+                    chromatic_aberration: None,
+                    ..DevelopSettings::default()
+                };
+                let (_, camera, _) = develop_with_dng(&frame, &settings);
+                let want = raw.map(|r| (r as f32 - 100.0) / 1000.0);
+                for (i, px) in camera.data.chunks(3).enumerate() {
+                    for c in 0..3 {
+                        assert!(
+                            (px[c] - want[c]).abs() < 1e-5,
+                            "{highlights:?}, raw {raw:?}: pixel {i} channel {c} is {} for {}",
+                            px[c],
+                            want[c]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// A sample the network pushes over the clip comes out of the DNG at
     /// 1.0 in its own channel: the file's warps in, the white balance's
     /// gains back out, then the clamp, as [`demosaic`] ends.
