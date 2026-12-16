@@ -1446,6 +1446,7 @@ fn run_develop(
         // denoiser's answer when there is one, else the demosaic's — not
         // a second demosaic, which would leave --ai-denoise out of the
         // DNG the preview and the TIFF carry.
+        let camera_denoised = camera.is_some();
         let image = match camera {
             Some(image) => image,
             None => {
@@ -1474,6 +1475,8 @@ fn run_develop(
             preview: Some(&preview),
             software: None,
             headroom: None,
+            // The learned denoiser's answer is the DNG's samples.
+            noise_reduced: camera_denoised,
         };
         let file =
             std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
