@@ -606,10 +606,13 @@ fn develop_learned(
         denoiser.label(),
         start.elapsed().as_secs_f32()
     );
-    let (tiling, runs) = (denoiser.tiling(), denoiser.runs());
+    let tiling = denoiser.tiling();
     // The answer for one prepare: from the cache when it is there, else
     // the network's, kept for the next run. The key covers the prepare,
-    // so the DNG's unclipped samples are a run of their own.
+    // so the DNG's unclipped samples are a run of their own. How the
+    // denoiser runs is read at each call, and again after a run: a run
+    // can turn fp16 off for the process, and its answer is then kept
+    // under the fp32 key, not the one read before it.
     let mut answer = |prepared: &greycard_core::develop::Prepared| -> Result<Vec<f32>> {
         let pattern = prepared
             .pattern
@@ -621,7 +624,7 @@ fn develop_learned(
         let cache = model.and_then(|m| match greycard_ai::DenoiseCache::user() {
             Ok(cache) => Some((
                 cache,
-                greycard_ai::DenoiseCache::key(m, tiling, runs, prepared),
+                greycard_ai::DenoiseCache::key(m, tiling, denoiser.runs(), prepared),
             )),
             Err(e) => {
                 tracing::warn!("no cache for the denoiser's answer: {e}");
@@ -651,7 +654,9 @@ fn develop_learned(
                         "learned denoiser ran in {:.1} s",
                         start.elapsed().as_secs_f32()
                     );
-                    if let Some((c, k)) = &cache {
+                    if let (Some((c, _)), Some(m)) = (&cache, model) {
+                        let k =
+                            &greycard_ai::DenoiseCache::key(m, tiling, denoiser.runs(), prepared);
                         match c.write(*k, frame, prepared, &rgb) {
                             Ok(()) => {
                                 tracing::info!(
@@ -2538,6 +2543,54 @@ mod tests {
         };
         develop_learned_with_answer(&blown, &no_ca, false, &mut answer).unwrap();
         assert_eq!(runs, 1);
+    }
+
+    /// A grey texture of edges, mosaicked with lateral CA: red
+    /// magnified about the center by 0.5%, blue shrunk by 0.4%, each
+    /// photosite's level its color's balanced value over its gain, none
+    /// near the white.
+    fn aberrated_frame(size: usize) -> RawFrame {
+        let texture = |x: f32, y: f32| {
+            let v = (x * 0.11).sin() * (y * 0.07).cos()
+                + (x * 0.031 + y * 0.052).sin()
+                + ((x * 0.9 + y * 0.37) * 0.23).sin() * 0.5
+                + ((x - y) * 0.017).cos() * 0.7;
+            0.5 + 0.3 * v / 3.2
+        };
+        let center = (size - 1) as f32 / 2.0;
+        raw_frame(size, |y, x, c| {
+            let scale = [1.005, 1.0, 0.996][c];
+            let at = |v: usize| center + (v as f32 - center) / scale;
+            let balanced = texture(at(x), at(y));
+            let gain = [2.0, 1.0, 4.0][c];
+            (100.0 + balanced / gain * 1000.0).round() as u16
+        })
+    }
+
+    /// The CA correction moves the display mosaic off the DNG's, which
+    /// it leaves out: a run of its own, so the preview is still
+    /// `--preview`'s. A frame too small for the correction to measure is
+    /// left as it was, and runs once.
+    #[test]
+    fn the_dng_runs_the_network_again_when_the_ca_correction_moves_the_mosaic() {
+        let settings = DevelopSettings {
+            highlights: HighlightMode::Clip,
+            ..DevelopSettings::default()
+        };
+        assert!(settings.chromatic_aberration.is_some());
+        let frame = aberrated_frame(400);
+        let (developed, _, runs) = develop_with_dng(&frame, &settings);
+        assert!(
+            developed.chromatic_aberration.is_some_and(|s| s.corrected),
+            "{:?}",
+            developed.chromatic_aberration
+        );
+        assert_eq!(runs, 2, "the CA moved the mosaic");
+        assert_eq!(developed.image.data, develop_alone(&frame, &settings).data);
+        let flat = flat_frame();
+        let (developed, _, runs) = develop_with_dng(&flat, &settings);
+        assert_eq!(runs, 1, "nothing for the CA to move");
+        assert_eq!(developed.image.data, develop_alone(&flat, &settings).data);
     }
 
     /// The DNG carries the camera's levels, unclipped: a red photosite

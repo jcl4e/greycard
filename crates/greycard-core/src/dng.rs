@@ -3,10 +3,11 @@
 //! A linear DNG stores demosaiced camera-space samples with the same color
 //! tags a camera's own DNG would carry: `AsShotNeutral`, `ColorMatrix1/2`,
 //! `CalibrationIlluminant1/2`. Nothing in the file is developed beyond the
-//! demosaic, and a denoise when `NoiseReductionApplied` says so. No white balance, no matrix, no tone: the consumer does those,
-//! exactly as it would for the original file, and the DNG tags give it what
-//! it needs. That makes this the pre-processor's product: our demosaic,
-//! their editor.
+//! demosaic, and a denoise when `NoiseReductionApplied` says so. No white
+//! balance, no matrix, no tone: the consumer does those, exactly as it
+//! would for the original file, and the DNG tags give it what it needs.
+//! That makes this the pre-processor's product: our demosaic, their
+//! editor.
 //!
 //! The container is written with rawler's DNG encoder, which is independent
 //! of its develop path. The samples, levels and color tags are all ours.
